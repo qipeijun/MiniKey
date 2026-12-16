@@ -18,7 +18,7 @@ permissions:
 jobs:
   build:
     name: 测试并构建 macOS 和 iOS
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 45
     env:
       MINIKEY_UPDATE_PUBLIC_KEY: ${{ vars.MINIKEY_UPDATE_PUBLIC_KEY }}
