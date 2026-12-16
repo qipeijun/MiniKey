@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="560" viewBox="0 0 1280 560">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#0A2636"/>
+      <stop offset="1" stop-color="#0A5C66"/>
+    </linearGradient>
+    <linearGradient id="mini" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#E9EEF0"/>
+      <stop offset="1" stop-color="#B9C4C8"/>
+    </linearGradient>
+    <clipPath id="card">
+      <rect width="1280" height="560" rx="24"/>
+    </clipPath>
+    <style>
+      text { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
+    </style>
+  </defs>
+
+  <rect width="1280" height="560" rx="24" fill="url(#bg)"/>
+  <g clip-path="url(#card)">
+    <circle cx="1100" cy="80" r="220" fill="#24ABB3" opacity="0.08"/>
+    <circle cx="160" cy="520" r="180" fill="#24ABB3" opacity="0.06"/>
+  </g>
+
+  <!-- 手机 -->
+  <g transform="translate(200 60)">
+    <rect width="240" height="440" rx="38" fill="#071A22" stroke="#2C8E95" stroke-width="2"/>
+    <rect x="12" y="12" width="216" height="416" rx="28" fill="#F2F6F7"/>
+    <rect x="88" y="22" width="64" height="18" rx="9" fill="#071A22"/>
+    <text x="32" y="78" font-size="22" font-weight="700" fill="#0B2A33">归航</text>
+    <rect x="28" y="96" width="184" height="104" rx="16" fill="#0A4A52"/>
+    <text x="44" y="130" font-size="19" font-weight="600" fill="#FFFFFF">Mac mini</text>
+    <text x="44" y="156" font-size="14" fill="#A9D3D6">公司 · 内网</text>
+    <rect x="44" y="168" width="64" height="22" rx="11" fill="#2FBF71" opacity="0.9"/>
+    <text x="76" y="184" font-size="13" fill="#FFFFFF" text-anchor="middle">在线</text>
+    <rect x="28" y="222" width="184" height="52" rx="14" fill="#086E75"/>
+    <text x="120" y="254" font-size="17" font-weight="600" fill="#FFFFFF" text-anchor="middle">重启并恢复连接</text>
+    <rect x="28" y="286" width="184" height="44" rx="12" fill="#FFFFFF" stroke="#D5DFE1"/>
+    <text x="120" y="314" font-size="15" fill="#0B2A33" text-anchor="middle">仅检查状态</text>
+    <!-- 面容识别 -->
+    <g transform="translate(96 350)" fill="none" stroke="#086E75" stroke-width="3" stroke-linecap="round">
+      <path d="M0 14 V6 a6 6 0 0 1 6 -6 H14"/>
+      <path d="M34 0 H42 a6 6 0 0 1 6 6 V14"/>
+      <path d="M48 34 V42 a6 6 0 0 1 -6 6 H34"/>
+      <path d="M14 48 H6 a6 6 0 0 1 -6 -6 V34"/>
+      <path d="M16 16 V20 M32 16 V20 M24 18 V28 H21 M17 34 q7 6 14 0"/>
+    </g>
+  </g>
+
+  <!-- 连接线 -->
+  <path d="M470 280 C 600 170, 700 170, 820 260" fill="none" stroke="#5FD0D6" stroke-width="3" stroke-dasharray="2 12" stroke-linecap="round"/>
+  <circle cx="645" cy="196" r="7" fill="#5FD0D6"/>
+  <rect x="565" y="120" width="160" height="40" rx="20" fill="#FFFFFF" opacity="0.12"/>
+  <text x="645" y="146" font-size="17" fill="#CDEEF0" text-anchor="middle">私网 / VPN</text>
+
+  <!-- 状态卡片 -->
+  <g transform="translate(820 70)">
+    <rect width="300" height="200" rx="20" fill="#FFFFFF" opacity="0.96"/>
+    <text x="24" y="42" font-size="18" font-weight="700" fill="#0B2A33">重启进度</text>
+    <g font-size="16" fill="#0B2A33">
+      <circle cx="36" cy="80" r="11" fill="#2FBF71"/>
+      <path d="M31 80 l4 4 l7 -8" fill="none" stroke="#FFF" stroke-width="2.5" stroke-linecap="round"/>
+      <text x="58" y="86">已重新联网</text>
+      <circle cx="36" cy="120" r="11" fill="#2FBF71"/>
+      <path d="M31 120 l4 4 l7 -8" fill="none" stroke="#FFF" stroke-width="2.5" stroke-linecap="round"/>
+      <text x="58" y="126">磁盘已解锁</text>
+      <circle cx="36" cy="160" r="11" fill="none" stroke="#086E75" stroke-width="3"/>
+      <circle cx="36" cy="160" r="4" fill="#086E75"/>
+      <text x="58" y="166" fill="#086E75" font-weight="600">等待屏幕共享响应</text>
+    </g>
+  </g>
+
+  <!-- Mac mini -->
+  <g transform="translate(800 330)">
+    <ellipse cx="170" cy="118" rx="170" ry="14" fill="#000" opacity="0.25"/>
+    <rect width="340" height="104" rx="22" fill="url(#mini)"/>
+    <rect y="80" width="340" height="24" rx="12" fill="#A3AFB4"/>
+    <circle cx="300" cy="56" r="5" fill="#2FBF71"/>
+    <text x="170" y="62" font-size="20" font-weight="600" fill="#5B6A70" text-anchor="middle">Mac mini</text>
+  </g>
+
+  <text x="640" y="526" font-size="15" fill="#8FC3C7" text-anchor="middle" opacity="0.8">界面示意，非实际截图</text>
+</svg>

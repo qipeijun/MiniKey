@@ -1,0 +1,17 @@
+#include "../Identity.xcconfig"
+PRODUCT_NAME = MiniKeyWidget
+PRODUCT_BUNDLE_IDENTIFIER = $(MINI_APP_ID).widget
+CURRENT_PROJECT_VERSION = 6
+MARKETING_VERSION = 0.6.0
+CODE_SIGN_STYLE = Automatic
+GENERATE_INFOPLIST_FILE = YES
+INFOPLIST_FILE = Config/Widget/Info.plist
+INFOPLIST_KEY_CFBundleDisplayName = 归航
+SWIFT_VERSION = 6.0
+SUPPORTED_PLATFORMS = iphoneos iphonesimulator
+SDKROOT = iphoneos
+IPHONEOS_DEPLOYMENT_TARGET = 17.0
+TARGETED_DEVICE_FAMILY = 1
+APPLICATION_EXTENSION_API_ONLY = YES
+SKIP_INSTALL = YES
+LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/Frameworks @executable_path/../../Frameworks

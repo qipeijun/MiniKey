@@ -1,0 +1,26 @@
+PRODUCT_NAME = MiniKey
+#include "../Identity.xcconfig"
+PRODUCT_BUNDLE_IDENTIFIER = $(MINI_APP_ID)
+CURRENT_PROJECT_VERSION = 6
+MARKETING_VERSION = 0.6.0
+CODE_SIGN_STYLE = Automatic
+GENERATE_INFOPLIST_FILE = YES
+INFOPLIST_KEY_CFBundleDisplayName = 归航
+INFOPLIST_KEY_NSLocalNetworkUsageDescription = 检查已配对的 Mac，并在你授权后请求重启或解锁。
+INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphone*] = YES
+INFOPLIST_KEY_UILaunchScreen_Generation[sdk=iphone*] = YES
+SWIFT_VERSION = 6.0
+SWIFT_OBJC_BRIDGING_HEADER = Sources/App/Bridge.h
+SDKROOT = auto
+SUPPORTED_PLATFORMS = iphoneos iphonesimulator macosx
+SUPPORTS_MACCATALYST = NO
+TARGETED_DEVICE_FAMILY = 1
+IPHONEOS_DEPLOYMENT_TARGET = 17.0
+MACOSX_DEPLOYMENT_TARGET = 14.0
+ENABLE_HARDENED_RUNTIME = YES
+OTHER_LDFLAGS = $(inherited) "$(DERIVED_FILE_DIR)/libMiniKey.a" -framework CoreFoundation -framework Security -lresolv
+INFOPLIST_FILE = Config/App/Info.plist
+INFOPLIST_KEY_NSFaceIDUsageDescription = 每次远程重启都验证你的身份，并保护本机快捷解锁记录。
+ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon
+ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor
+CODE_SIGN_ENTITLEMENTS[sdk=macosx*] = Config/App/MiniKey-mac.entitlements

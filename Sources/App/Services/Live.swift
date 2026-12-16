@@ -1,0 +1,157 @@
+import CryptoKit
+import Foundation
+import LocalAuthentication
+import Network
+
+extension Device {
+    var account: String {
+        let identity = [id.uuidString, user, pin].joined(separator: "|")
+        return SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+}
+
+#if os(macOS)
+    import AppKit
+#else
+    import UIKit
+#endif
+
+@MainActor final class TargetVerifier {
+    private let monitor = NWPathMonitor()
+    private var path: NWPath?
+    init() {
+        monitor.pathUpdateHandler = { [weak self] value in
+            Task { @MainActor in self?.path = value }
+        }
+        monitor.start(queue: DispatchQueue(label: "MiniKey.path"))
+    }
+    deinit { monitor.cancel() }
+    func verify(_ d: Device) async -> Verification {
+        if let p = path, p.status == .unsatisfied {
+            if p.unsatisfiedReason == .localNetworkDenied { return .denied }
+            if p.unsatisfiedReason == .notAvailable { return .offline }
+        }
+        let handle = MKNewCheck()
+        let raw = await withTaskCancellationHandler {
+            await Task.detached(priority: .userInitiated) {
+                MKCheck(handle, d.endpoint, d.pin)
+            }.value
+        } onCancel: {
+            MKCancelCheck(handle)
+        }
+        return Verification(rawValue: raw) ?? .invalid
+    }
+}
+
+@MainActor final class CredentialProvider {
+    private var active: LAContext?
+    func invalidate() {
+        active?.invalidate()
+        active = nil
+    }
+    func obtain(_ d: Device, _ quick: Bool, _ save: Bool, _ input: () -> String) async throws
+        -> String
+    {
+        let context = LAContext()
+        active = context
+        try await Vault.authorize(d, strict: quick || save, context: context)
+        try Task.checkCancellation()
+        // A biometric sheet can briefly make the scene inactive. Never continue
+        // if another app owns the foreground after the system prompt closes.
+        for _ in 0..<15 {
+            if inForeground { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        guard inForeground, active === context else { throw AccessFailure.cancelled }
+        if !quick { return input() }
+        // 认证、读取和取消共用同一个 LAContext，留在主执行器内访问。
+        let value = try Vault.read(d, context)
+        guard inForeground, active === context else { throw AccessFailure.cancelled }
+        return value
+    }
+    func restartKey(_ d: Device) async throws -> Data {
+        let context = LAContext()
+        active = context
+        let data = try await Pairing.approve(d, context: context)
+        for _ in 0..<15 {
+            if inForeground { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        guard inForeground, active === context else { throw AccessFailure.cancelled }
+        return data
+    }
+    private var inForeground: Bool {
+        #if os(macOS)
+            return NSApplication.shared.isActive
+        #else
+            return UIApplication.shared.applicationState == .active
+        #endif
+    }
+}
+
+extension ConnectionServices {
+    static func live() -> Self {
+        let verifier = TargetVerifier()
+        let credentials = CredentialProvider()
+        return Self(
+            verify: verifier.verify, authorize: credentials.obtain,
+            invalidate: credentials.invalidate,
+            submit: { d, password in
+                let raw = await Task.detached(priority: .userInitiated) {
+                    MKUnlock(d.endpoint, d.user, d.pin, password)
+                }.value
+                return Outcome(rawValue: raw) ?? .uncertain
+            },
+            enroll: { d, password in
+                await Task.detached { Vault.save(password, for: d) }.value
+            }, persist: { $0.persist() },
+            openShortcut: { route in
+                let name = route == .relay ? "Relay" : "Connect"
+                guard let url = URL(string: "shortcuts://run-shortcut?name=MiniKey%20" + name) else {
+                    return false
+                }
+                #if os(macOS)
+                    return NSWorkspace.shared.open(url)
+                #else
+                    return await UIApplication.shared.open(url, options: [:])
+                #endif
+            },
+            screen: { host in
+                await Task.detached { MKScreenReady(host) == 1 }.value
+            },
+            evidence: { d in
+                await Task.detached(priority: .userInitiated) {
+                    if d.hasReceiver, let peer = d.receiverKey {
+                        let reply = MKReceiverCheck(d.endpoint, peer)
+                        if reply == 1 { return BootEvidence.system }
+                        if reply == 2 { return BootEvidence.receiverChanged }
+                    }
+                    return BootEvidence(rawValue: MKBootStage(d.endpoint, d.user, d.pin)) ?? .down
+                }.value
+            },
+            bootMarker: { d in
+                guard let peer = d.receiverKey, d.hasReceiver else { return nil }
+                return await Task.detached(priority: .userInitiated) { () -> Data? in
+                    var output = [UInt8](repeating: 0, count: 32)
+                    let status = output.withUnsafeMutableBufferPointer {
+                        MKReceiverMarker(d.recovery == .managed ? 1 : 0, d.endpoint, peer, $0.baseAddress, 32)
+                    }
+                    return status == 1 ? Data(output) : nil
+                }.value
+            }, restartApproval: credentials.restartKey,
+            restart: { d, key, marker in
+                guard let peer = d.receiverKey, d.hasReceiver, marker.count == 32, key.count == 32 else {
+                    return .denied
+                }
+                let result = await Task.detached(priority: .userInitiated) {
+                    key.withUnsafeBytes { (ptr: UnsafeRawBufferPointer) in
+                        MKRequestRestart(
+                            d.recovery == .managed ? 1 : 0, marker.base64EncodedString(), d.endpoint, peer,
+                            ptr.bindMemory(to: UInt8.self).baseAddress, 32)
+                    }
+                }.value
+                return RestartResult(rawValue: result) ?? .uncertain
+            })
+    }
+}

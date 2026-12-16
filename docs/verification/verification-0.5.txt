@@ -1,0 +1,19 @@
+all modules verified
+ok  	local/minikey	1.308s
+PASS paired restart → offline → locked → explicit single unlock, durable recovery and separate desktop/UU
+PASS missing rehearsal, ambiguous state, identity mismatch, booted skip and external recovery
+PASS interrupted approval, network failure, denied request, late ACK, missing ACK and timeout without retry
+PASS NetBird rehearsal, delayed screen, explicit registration, no secrets or reboot, expiry and import
+PASS no outage, locked disk, changed host before or after RFB, login already completed, outage and RFB timeout
+PASS unchanged boot, stale reboot registration, private-only credential-free desktop handoff
+PASS preflight stops before approval on missing RFB and suppresses password on unknown managed stage
+PASS actual return can count as rehearsal after manual desktop confirmation and a new boot marker
+PASS managed single-use gate, automatic relay return without reboot, foreground check-only resume
+PASS journal corruption/write failure and untrusted non-credential import
+PASS C bridge, profile validation, v1/v2 migration and corrupt input preservation
+PASS seven preflight failures, cross-route block and explicit review
+PASS bounded network preparation, one return check, no submission
+PASS double-tap, one credential read and one send, distinct outcomes
+PASS authentication errors and explicit enrollment success/failure
+PASS late checks and approvals ignored, committed request cannot be resubmitted
+PASS startup monitor disabled, capped, manual and stopped

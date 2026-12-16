@@ -1,0 +1,100 @@
+name: MiniKey Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 版本号（如 0.6.1，留空使用工程版本）
+        type: string
+        required: false
+
+concurrency:
+  group: minikey-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: 测试并构建 macOS 和 iOS
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      MINIKEY_UPDATE_PUBLIC_KEY: ${{ vars.MINIKEY_UPDATE_PUBLIC_KEY }}
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: Sources/Core/go.sum
+      - name: 核心回归测试
+        run: |
+          xcodebuild -version
+          go version
+          bash scripts/verify-core.sh
+          bash scripts/verify-update.sh
+      - name: 构建并校验双端安装包
+        id: package
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          : "${MINIKEY_UPDATE_PUBLIC_KEY:?请设置更新签名公钥}"
+          bash scripts/build-release.sh "$VERSION"
+      - name: 为双端校验文件签名
+        env:
+          VERSION: ${{ steps.package.outputs.version }}
+          MINIKEY_UPDATE_PRIVATE_KEY: ${{ secrets.MINIKEY_UPDATE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          : "${MINIKEY_UPDATE_PRIVATE_KEY:?请设置更新签名私钥}"
+          printf '%s\n' "$MINIKEY_UPDATE_PRIVATE_KEY" | env -u MINIKEY_UPDATE_PRIVATE_KEY swift scripts/sign-update.swift sign "build/release/$VERSION/SHA256SUMS"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: minikey-release
+          path: build/release/${{ steps.package.outputs.version }}/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: 发布 GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: minikey-release
+          path: release
+      - name: 校验文件并发布到本次构建的提交
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MINIKEY_UPDATE_PUBLIC_KEY: ${{ vars.MINIKEY_UPDATE_PUBLIC_KEY }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          mac="MiniKey-$VERSION-macOS-universal.zip"
+          ios="MiniKey-$VERSION-iOS-unsigned.ipa"
+          test -s "$mac"
+          test -s "$ios"
+          # 将 CryptoKit 的 32 字节 Ed25519 公钥封装为 OpenSSL 可读的 SubjectPublicKeyInfo。
+          { printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'; printf '%s' "$MINIKEY_UPDATE_PUBLIC_KEY" | base64 -d; } > "$RUNNER_TEMP/update.der"
+          openssl pkeyutl -verify -pubin -keyform DER -inkey "$RUNNER_TEMP/update.der" -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig
+          sha256sum --check SHA256SUMS
+          tag="v$VERSION"
+          refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$tag" <<< "$refs"; then
+            echo "::error::标签 $tag 已存在，请使用新版本号。"
+            exit 1
+          fi
+          gh release create "$tag" "$mac" "$ios" SHA256SUMS SHA256SUMS.sig \
+            --target "$GITHUB_SHA" --title "MiniKey $tag" \
+            --notes "macOS 14+ 通用包使用本地签名，未经 Apple 公证。iOS 17+ 真机 IPA 未签名，安装前请使用同一团队为主应用和 Widget 签名。"

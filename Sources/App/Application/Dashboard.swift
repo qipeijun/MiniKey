@@ -1,0 +1,1178 @@
+import SwiftUI
+
+#if os(macOS)
+    import AppKit
+#endif
+
+/// 控制端设备舱与状态驱动首页，供 iOS 独立视图与 macOS 双栏详情区共用。
+@MainActor struct Dashboard: View {
+    private enum ActionTab: String, CaseIterable, Identifiable {
+        case restart = "远程重启"
+        case unlock = "磁盘解锁"
+        var id: String { rawValue }
+    }
+
+    let flow: ConnectionCoordinator
+    /// macOS 嵌入 NavigationSplitView 时为 true，由外层容器提供导航与设备列表。
+    var embeddedInSplitView: Bool = false
+    /// 外部（如 macOS 侧边栏）请求新建设备时的触发令牌。
+    var createTrigger: UUID = UUID()
+
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.openURL) private var openURL
+
+    @State private var actionTab: ActionTab = .restart
+    @State private var drill: Device?
+    @State private var finish = false
+    @State private var showCode = false
+    @State private var showDrillSheet = false
+    @State private var draft: Device?
+    @State private var openImportInEditor = false
+    @State private var password = ""
+    @State private var save = false
+    @State private var manual = false
+    @State private var remove = false
+    @State private var review = false
+    @State private var showHelp = false
+    @State private var showUpdate = false
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        Group {
+            if embeddedInSplitView {
+                scrollContent
+            } else {
+                NavigationStack {
+                    scrollContent
+                        .navigationTitle("归航")
+                        #if os(iOS)
+                            .navigationBarTitleDisplayMode(.large)
+                        #endif
+                        .toolbar {
+                            toolbarContent
+                        }
+                }
+            }
+        }
+        .sheet(isPresented: $showCode) {
+            if let d = flow.library.current, let text = try? DeviceTransfer(d).encode() {
+                TransferCard(payload: text)
+            }
+        }
+        .sheet(isPresented: $showDrillSheet) {
+            if let d = flow.library.current {
+                DrillSheet(
+                    device: d,
+                    flow: flow,
+                    onRegisterRequest: { drill = d },
+                    onRevokeDrill: { revokeDrill(d) },
+                    onEditDevice: {
+                        reset()
+                        openImportInEditor = false
+                        draft = d
+                    }
+                )
+                .presentationDetents([.medium, .large])
+            }
+        }
+        #if os(iOS)
+            .sheet(isPresented: $showUpdate) {
+                UpdateView().presentationDetents([.medium, .large])
+            }
+        #endif
+        .sheet(isPresented: $showHelp) {
+            HelpSheet()
+                .presentationDetents([.medium, .large])
+        }
+        .sheet(item: $draft) { value in
+            Editor(
+                draft: value,
+                openImportByDefault: openImportInEditor,
+                onSave: update
+            )
+        }
+        .confirmationDialog("移除设备并删除归航在本机保存的密码？", isPresented: $remove, titleVisibility: .visible) {
+            Button("移除设备", role: .destructive) { deleteSelected() }
+        }
+        .alert("请在 Mac 本机比对 ED25519 指纹", isPresented: $review) {
+            Button("已核对，仅复查主机") { flow.begin(quick: false, review: true) }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(flow.library.current?.pin ?? "")
+        }
+        .alert(
+            "登记已完成的外网演练？",
+            isPresented: Binding(get: { drill != nil }, set: { if !$0 { drill = nil } }),
+            presenting: drill
+        ) { target in
+            Button("我已完成外网重启并恢复桌面") {
+                guard flow.mayRegister(target) else { return }
+                var next = target
+                next.registeredBoot = target.recovery == .managed ? flow.confirmedBoot : nil
+                next.observedReturn = target.recovery == .managed ? flow.trialReturn : nil
+                next.drillAt = Date()
+                next.drillRoute = RoutePlanner.select(target)
+                _ = update(next)
+            }
+            Button("尚未验证", role: .cancel) {}
+        } message: { target in
+            Text(
+                target.recovery == .managed
+                    ? "确认确实重启了这台 Mac，且在无人登录时从外网看到了登录窗口，已亲自登录并操作桌面。网络中断和共享响应本身不能证明这些条件。"
+                    : "确认通过独立中转从外网实际完成了重启、解锁和进入桌面。仅当前可达不能证明重启后可恢复。")
+        }
+        .alert("结束跟踪并允许新操作？", isPresented: $finish) {
+            Button("已核实结果，结束跟踪") { flow.finishTask() }
+            Button("继续保留", role: .cancel) {}
+        } message: {
+            Text("仅清除本机未决记录，不能撤回已经提交的操作。请先在目标端核实结果，避免重复操作。")
+        }
+        .onAppear {
+            syncDefaultTab(for: flow.library.current)
+            if phase == .active { flow.reconcile() }
+        }
+        .onChange(of: flow.library.current?.id) { _, _ in
+            syncDefaultTab(for: flow.library.current)
+        }
+        .onChange(of: flow.evidence) { _, evidence in
+            if evidence == .locked {
+                withAnimation(.snappy(duration: 0.25)) { actionTab = .unlock }
+            }
+        }
+        .onChange(of: flow.resetInput) { _, _ in reset() }
+        .onChange(of: createTrigger) { _, _ in
+            guard !flow.busy else { return }
+            reset()
+            openImportInEditor = false
+            draft = Device()
+        }
+        .onChange(of: phase) { _, p in
+            if p == .active {
+                flow.returned()
+                flow.reconcile()
+            }
+            if p == .background {
+                reset()
+                flow.leftApp()
+            }
+            #if os(macOS)
+                if p == .inactive && flow.stage != .authorizing {
+                    reset()
+                    flow.leftApp()
+                }
+            #endif
+        }
+        .onDisappear {
+            reset()
+            flow.leftApp()
+        }
+    }
+
+    private var scrollContent: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if let d = flow.library.current {
+                        heroDeviceCard(d).id("top")
+
+                        if d.valid {
+                            coreArea(d).id("unlock")
+
+                            if flow.pending == nil && d.identityBlocked != true
+                                && flow.evidence != .receiverChanged
+                            {
+                                quickToolsSection(d).id("status")
+                            }
+                        } else {
+                            invalidDeviceCard(d)
+                        }
+                    } else {
+                        emptyWelcomeCard.id("top")
+                    }
+                }
+                .frame(maxWidth: 540)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 16)
+                .frame(maxWidth: .infinity)
+            }
+            .background(MKTheme.canvas)
+            .animation(.snappy(duration: 0.28), value: flow.stage)
+            .animation(.snappy(duration: 0.28), value: flow.pending != nil)
+            .animation(.snappy(duration: 0.28), value: flow.evidence)
+            .onOpenURL { url in
+                guard url.scheme == "minikey", let path = url.host,
+                    ["devices", "unlock", "status"].contains(path), !flow.busy, draft == nil
+                else { return }
+                reset()
+                if path == "unlock" {
+                    actionTab = .unlock
+                }
+                withAnimation(.snappy(duration: 0.25)) {
+                    proxy.scrollTo(
+                        path == "devices" || flow.library.current == nil ? "top" : path,
+                        anchor: .top)
+                }
+            }
+        }
+        .toolbar {
+            if embeddedInSplitView {
+                toolbarContent
+            }
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        ToolbarItemGroup(placement: .automatic) {
+            #if os(iOS)
+                Menu {
+                    Button("使用说明", systemImage: "questionmark.circle") { showHelp = true }
+                    Button("检查更新", systemImage: "arrow.down.circle") { showUpdate = true }
+                } label: {
+                    Label("更多", systemImage: "ellipsis.circle")
+                }
+                .disabled(flow.busy)
+            #else
+                Button("使用说明", systemImage: "questionmark.circle") { showHelp = true }
+                    .disabled(flow.busy)
+            #endif
+
+            Button {
+                reset()
+                openImportInEditor = false
+                draft = Device()
+            } label: {
+                Label("添加设备", systemImage: "plus")
+            }
+            .disabled(flow.busy)
+        }
+    }
+
+    // MARK: - 顶部设备舱（Hero Card）
+
+    private func heroDeviceCard(_ d: Device) -> some View {
+        let currentRoute = RoutePlanner.select(d)
+        let badge = heroStatus(d)
+
+        return VStack(alignment: .leading, spacing: 14) {
+            MKGlassContainer(spacing: 8) {
+                HStack(alignment: .center, spacing: 10) {
+                    Menu {
+                        ForEach(flow.library.devices) { item in
+                            Button {
+                                var next = flow.library
+                                next.selected = item.id
+                                reset()
+                                flow.replace(next)
+                            } label: {
+                                Label(
+                                    item.name,
+                                    systemImage: item.id == d.id ? "checkmark" : "desktopcomputer")
+                            }
+                        }
+                        Divider()
+                        Button {
+                            reset()
+                            openImportInEditor = false
+                            draft = Device()
+                        } label: {
+                            Label("添加新设备…", systemImage: "plus")
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "macmini.fill")
+                                .font(.title3)
+                            Text(d.name)
+                                .font(.headline)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2.weight(.bold))
+                                .opacity(0.8)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .mkHeroGlassCapsule(interactive: true)
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer(minLength: 6)
+
+                    StatusPill(
+                        title: badge.title,
+                        tone: badge.tone,
+                        onDark: true,
+                        pulsing: flow.busy
+                    )
+
+                    Menu {
+                        Button {
+                            reset()
+                            openImportInEditor = false
+                            draft = d
+                        } label: {
+                            Label("编辑设备与配对", systemImage: "slider.horizontal.3")
+                        }
+                        Button {
+                            showDrillSheet = true
+                        } label: {
+                            Label("恢复方式与演练", systemImage: "checklist")
+                        }
+                        Divider()
+                        Button {
+                            reset()
+                            showCode = true
+                        } label: {
+                            Label("显示设备迁移二维码", systemImage: "qrcode")
+                        }
+                        if let text = try? DeviceTransfer(d).encode() {
+                            ShareLink(item: text) {
+                                Label("共享地址与账户（无密码）", systemImage: "square.and.arrow.up")
+                            }
+                        }
+                        if d.saved {
+                            Divider()
+                            Button(role: .destructive) {
+                                forget(d)
+                            } label: {
+                                Label("移除本机保存的密码", systemImage: "key.slash")
+                            }
+                        }
+                        Divider()
+                        Button(role: .destructive) {
+                            remove = true
+                        } label: {
+                            Label("移除设备", systemImage: "trash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.subheadline.weight(.bold))
+                            .frame(width: 30, height: 30)
+                            .mkHeroGlassCapsule(interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("管理设备")
+                }
+            }
+
+            HStack(spacing: 8) {
+                Text("\(d.user)@\(d.endpoint)")
+                    .font(.system(.callout, design: .monospaced))
+                    .opacity(0.92)
+                    .textSelection(.enabled)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                if let t = d.verifiedAt {
+                    Text("核验 " + t.formatted(date: .omitted, time: .shortened))
+                        .font(.caption2)
+                        .opacity(0.7)
+                }
+            }
+
+            MKGlassContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    Menu {
+                        ForEach(Route.allCases) { r in
+                            Button {
+                                var changed = d
+                                changed.route = r
+                                changed.automaticRoute = false
+                                reset()
+                                if changed.valid { _ = update(changed) } else {
+                                    openImportInEditor = false
+                                    draft = changed
+                                }
+                            } label: {
+                                Label(
+                                    r.title,
+                                    systemImage: r == currentRoute ? "checkmark" : routeSymbol(r))
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: routeSymbol(currentRoute))
+                                .font(.caption2)
+                            Text(currentRoute.title)
+                                .font(.caption.weight(.medium))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                                .opacity(0.8)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .mkHeroGlassCapsule(interactive: true)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        showDrillSheet = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(
+                                systemName: d.rehearsed
+                                    ? "checkmark.seal.fill"
+                                    : (d.recovery == .untested ? "lock.shield" : "exclamationmark.circle")
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(
+                                d.rehearsed
+                                    ? Color(red: 0.40, green: 0.95, blue: 0.62)
+                                    : (d.recovery == .untested
+                                        ? .white.opacity(0.85) : Color(red: 1.0, green: 0.80, blue: 0.35))
+                            )
+                            Text(recoveryShortLabel(d))
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .mkHeroGlassCapsule(interactive: true)
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(20)
+        .foregroundStyle(.white)
+        .tint(.white)
+        .background(
+            MKTheme.heroGradient,
+            in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .strokeBorder(.white.opacity(0.14), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.08), radius: 12, x: 0, y: 6)
+        .disabled(flow.busy)
+    }
+
+    private func heroStatus(_ d: Device) -> (title: String, tone: MKStatusTone) {
+        if d.identityBlocked == true || flow.evidence == .receiverChanged {
+            return ("身份待复核", .danger)
+        }
+        if flow.busy {
+            return (shortStageTitle, .active)
+        }
+        if flow.stage == .needsNetwork {
+            return ("网络未通", .warning)
+        }
+        if flow.pending != nil {
+            return ("恢复跟踪中", .warning)
+        }
+        switch flow.evidence {
+        case .system: return ("接收端在线", .online)
+        case .locked: return ("等待解锁", .warning)
+        case .down: return ("暂未连通", .neutral)
+        case .unknown: return ("主机可达", .active)
+        case .changed, .receiverChanged: return ("身份异常", .danger)
+        case nil: return ("未检查", .neutral)
+        }
+    }
+
+    private var shortStageTitle: String {
+        switch flow.stage {
+        case .checking: return "检查中"
+        case .restarting: return "发送重启"
+        case .recovering: return "等待上线"
+        case .authorizing: return "等待确认"
+        case .sending: return "提交中"
+        case .saving: return "保存中"
+        case .waiting: return "等待网络"
+        default: return "处理中"
+        }
+    }
+
+    private func routeSymbol(_ route: Route) -> String {
+        switch route {
+        case .home: return "wifi"
+        case .tail: return "point.3.connected.trianglepath.dotted"
+        case .relay: return "arrow.triangle.swap"
+        case .netbird: return "network"
+        }
+    }
+
+    private func recoveryShortLabel(_ d: Device) -> String {
+        switch d.recovery {
+        case .untested: return "仅检查与解锁"
+        case .gateway: return d.rehearsed ? "独立中转 · 已演练" : "独立中转 · 未演练"
+        case .managed: return d.rehearsed ? "单机模式 · 已演练" : "单机模式 · 未演练"
+        }
+    }
+
+    // MARK: - 动态核心区（按状态互斥展示）
+
+    @ViewBuilder
+    private func coreArea(_ d: Device) -> some View {
+        if d.identityBlocked == true {
+            blockedIdentityCard(d)
+        } else if flow.evidence == .receiverChanged {
+            receiverChangedCard(d)
+        } else if flow.pending != nil {
+            RecoveryTimelineCard(
+                device: d,
+                flow: flow,
+                isPhone: isPhone,
+                desktopButton: desktopButton,
+                password: $password,
+                save: $save,
+                manual: $manual,
+                focused: $focused,
+                onUnlock: start(quick:),
+                onOpenDesktop: { openDesktop(d) },
+                onRequestFinish: { finish = true }
+            )
+        } else if flow.busy {
+            busyProgressCard
+        } else if flow.stage == .needsNetwork {
+            needsNetworkCard(d)
+        } else {
+            idleActionDeck(d)
+        }
+    }
+
+    // 状态：安全阻断（SSH 主机指纹不符）
+    private func blockedIdentityCard(_ d: Device) -> some View {
+        SurfaceCard(spacing: 12, tint: .red) {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.shield.fill")
+                    .font(.title2)
+                    .foregroundStyle(.red)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("无法确认是你的 Mac，已停止")
+                        .font(.headline)
+                        .foregroundStyle(.red)
+                    Text("切换线路不会清除警示。请在目标 Mac 本机核对指纹后再复查。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            PrimaryActionButton(
+                title: "比对并复核指纹",
+                systemImage: "checkmark.shield",
+                tint: .red
+            ) {
+                review = true
+            }
+        }
+    }
+
+    // 状态：接收端公钥变更
+    private func receiverChangedCard(_ d: Device) -> some View {
+        SurfaceCard(spacing: 12, tint: .orange) {
+            HStack(spacing: 10) {
+                Image(systemName: "key.radiowaves.forward.fill")
+                    .font(.title2)
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("接收端公钥已变化")
+                        .font(.headline)
+                        .foregroundStyle(.orange)
+                    Text("为防连接到陌生主机，当前已暂停重启与解锁，请在现场核对并重新配对。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            PrimaryActionButton(
+                title: "打开设备设置重新配对",
+                systemImage: "slider.horizontal.3",
+                tint: .orange
+            ) {
+                reset()
+                openImportInEditor = false
+                draft = d
+            }
+        }
+    }
+
+    // 状态：忙碌中（非 pending 时的检查 / 等待网络 / 发送）
+    private var busyProgressCard: some View {
+        SurfaceCard(spacing: 14) {
+            HStack(spacing: 12) {
+                Image(systemName: flow.stage == .waiting ? "wifi.exclamationmark" : "antenna.radiowaves.left.and.right")
+                    .font(.title2)
+                    .foregroundStyle(MKTheme.brand)
+                    .symbolEffect(.pulse, isActive: true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(stepTitle).font(.headline)
+                    if !flow.note.isEmpty {
+                        Text(flow.note)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if flow.stage != .waiting {
+                    ProgressView().controlSize(.regular)
+                }
+            }
+
+            if flow.stage == .waiting {
+                PrimaryActionButton(title: "已连接网络，立即复查", systemImage: "arrow.clockwise") {
+                    flow.recheck(manual: true)
+                }
+            }
+
+            if !flow.committed {
+                Button("取消本次操作") { flow.cancel() }
+                    .mkGlassButtonStyle()
+                    .frame(maxWidth: .infinity)
+            }
+        }
+    }
+
+    // 状态：网络未就绪
+    private func needsNetworkCard(_ d: Device) -> some View {
+        let route = RoutePlanner.select(d)
+        return SurfaceCard(spacing: 14, tint: .orange) {
+            HStack(spacing: 10) {
+                Image(systemName: "wifi.slash")
+                    .font(.title2)
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("暂时连不到 \(d.name)")
+                        .font(.headline)
+                    Text(flow.note.isEmpty ? "请先连接 \(route.title)，确认可抵达目标私网后再复查。" : flow.note)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            PrimaryActionButton(title: "准备连接网络", systemImage: "network") {
+                flow.prepare()
+            }
+            Button("结束本次连接") { flow.cancel() }
+                .mkGlassButtonStyle()
+                .frame(maxWidth: .infinity)
+        }
+    }
+
+    // 状态：日常待命主操作舱
+    private func idleActionDeck(_ d: Device) -> some View {
+        let supportsRestart = d.hasReceiver && d.recovery != .untested
+
+        return VStack(alignment: .leading, spacing: 14) {
+            // 若有最新状态回执或说明，以轻横幅形式置顶反馈，避免与主按钮混在一起
+            if let notice = latestNotice(d) {
+                noticeBanner(title: notice.title, detail: notice.detail, tone: notice.tone, time: flow.checkedAt)
+            }
+
+            SurfaceCard(spacing: 16) {
+                if supportsRestart {
+                    Picker("操作模式", selection: $actionTab) {
+                        ForEach(ActionTab.allCases) { tab in
+                            Text(tab.rawValue).tag(tab)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                } else {
+                    HStack {
+                        Label("文件保险箱解锁", systemImage: "lock.shield")
+                            .font(.headline)
+                        Spacer()
+                        Button("配置远程重启 ›") {
+                            reset()
+                            openImportInEditor = false
+                            draft = d
+                        }
+                        .font(.caption.weight(.medium))
+                        .buttonStyle(.plain)
+                        .foregroundStyle(MKTheme.brand)
+                    }
+                }
+
+                if supportsRestart && actionTab == .restart {
+                    restartActionView(d)
+                } else {
+                    unlockActionView(d)
+                }
+            }
+        }
+    }
+
+    private func latestNotice(_ d: Device) -> (title: String, detail: String?, tone: MKStatusTone)? {
+        if let outcome = flow.outcome, d.identityBlocked != true {
+            let tone: MKStatusTone = {
+                switch outcome {
+                case .unlocked, .normal: return .online
+                case .uncertain: return .warning
+                case .refused, .wrongKey, .challenge, .invalid: return .danger
+                case .offline: return .neutral
+                }
+            }()
+            return (outcome.text.0, outcome.text.1, tone)
+        }
+        if !flow.note.isEmpty {
+            let tone: MKStatusTone =
+                flow.evidence == .system ? .online : (flow.evidence == .locked ? .warning : .active)
+            return (flow.evidence?.title ?? "最新检查", flow.note, tone)
+        }
+        if let evidence = flow.evidence {
+            let tone: MKStatusTone =
+                evidence == .system ? .online : (evidence == .locked ? .warning : .neutral)
+            return (evidence.title, nil, tone)
+        }
+        return nil
+    }
+
+    private func noticeBanner(title: String, detail: String?, tone: MKStatusTone, time: Date?) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: tone == .online ? "checkmark.circle.fill" : (tone == .danger ? "exclamationmark.triangle.fill" : "info.circle.fill"))
+                .foregroundStyle(tone.foreground)
+                .font(.body)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text(title).font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if let time {
+                        Text(time.formatted(date: .omitted, time: .standard))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if let detail, !detail.isEmpty {
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(MKTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(tone.foreground.opacity(0.25), lineWidth: 1)
+        )
+    }
+
+    // 分页 1：一键远程重启
+    private func restartActionView(_ d: Device) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("将请求重启 **\(d.name)**（\(d.endpoint)），目标端有约 10 秒可取消，请先保存文稿。")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+            if !d.rehearsed {
+                Button {
+                    showDrillSheet = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text("此线路尚未登记外网演练，建议先在现场测试")
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Text("去演练 ›")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+
+            PrimaryActionButton(
+                title: "重启并恢复连接 · \(Vault.label)",
+                systemImage: "arrow.clockwise",
+                role: .destructive,
+                disabled: !flow.canRestart || !Vault.supported
+            ) {
+                guard phase == .active else { return }
+                reset()
+                flow.requestRestart(expected: d)
+            }
+
+            if !Vault.supported {
+                Label("请先在本机启用 Face ID 或 Touch ID。", systemImage: "exclamationmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else if d.recovery == .managed {
+                Text("单机模式依赖外部认证重启与登录前联网，归航无法校验外部授权是否仍有效。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    // 分页 2：FileVault 磁盘解锁
+    private func unlockActionView(_ d: Device) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if flow.outcome == .uncertain || flow.outcome == .normal || flow.outcome == .unlocked {
+                Text("本次解锁已提交，请通过「仅检查状态」或远程桌面核实系统启动。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else if flow.evidence == .system {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    Text("macOS 已在运行，当前无需解锁磁盘。")
+                        .font(.callout)
+                }
+            } else if !flow.canUnlock {
+                Text("当前仅可检查连接，请先核实上次操作与设备身份。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                let quick = d.saved && !manual && !flow.manualOnly
+                if !quick {
+                    HStack(spacing: 8) {
+                        Image(systemName: "key.fill")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        SecureField("输入 Mac 密码或使用「密码」填充", text: $password)
+                            .textContentType(.password)
+                            .focused($focused)
+                            .textFieldStyle(.plain)
+                            .onSubmit { if !password.isEmpty { start(quick: false) } }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 11)
+                    .background(MKTheme.subtleFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                    if !d.saved && Vault.supported {
+                        Toggle("验证成功后存入本机钥匙串", isOn: $save)
+                            .font(.callout)
+                    }
+                }
+
+                PrimaryActionButton(
+                    title: quick ? "检查并解锁 · \(Vault.label)" : "检查并解锁",
+                    systemImage: quick ? "faceid" : "lock.open",
+                    disabled: !quick && password.isEmpty
+                ) {
+                    start(quick: quick)
+                }
+
+                if d.saved && !flow.manualOnly {
+                    Button(quick ? "改用手动输入密码" : "返回 \(Vault.label) 快捷解锁") {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            manual.toggle()
+                            password = ""
+                        }
+                    }
+                    .font(.caption.weight(.medium))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(MKTheme.brand)
+                }
+
+                Text(
+                    d.recovery == .managed
+                        ? "仅在识别到 FileVault 锁定提示时才会请求密码。"
+                        : "先核验主机指纹，再按系统认证提示提交一次磁盘密码。"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    // MARK: - 底部轻量快捷栏 & 屏幕共享状态条
+
+    private func quickToolsSection(_ d: Device) -> some View {
+        let check = flow.monitor
+        let canOpenDesktop =
+            d.recovery == .managed
+            ? (!flow.busy && flow.desktopEndpoint != nil)
+            : (!isPhone && !flow.busy)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            MKGlassContainer(spacing: 10) {
+                HStack(spacing: 10) {
+                    QuickTileButton(
+                        title: "仅检查状态",
+                        systemImage: "magnifyingglass",
+                        disabled: flow.stage != .idle
+                    ) {
+                        flow.inspect()
+                    }
+
+                    QuickTileButton(
+                        title: "等待上线",
+                        systemImage: "clock.arrow.circlepath",
+                        disabled: flow.stage != .idle
+                    ) {
+                        flow.inspect(wait: true)
+                    }
+
+                    if d.recovery == .managed || !isPhone {
+                        QuickTileButton(
+                            title: isPhone ? "Jump 桌面" : "屏幕共享",
+                            systemImage: "desktopcomputer",
+                            highlight: d.recovery == .managed && flow.desktopEndpoint != nil,
+                            disabled: !canOpenDesktop
+                        ) {
+                            openDesktop(d)
+                        }
+                    } else if d.watch {
+                        QuickTileButton(
+                            title: check.running ? "停止检查" : "查屏幕共享",
+                            systemImage: check.running ? "stop.circle" : "display",
+                            highlight: check.running,
+                            disabled: flow.busy
+                        ) {
+                            if check.running { check.stop() } else { check.start(d, repeating: false) }
+                        }
+                    }
+                }
+            }
+
+            // 屏幕共享检查中或有最新响应时，展示紧凑的一行反馈条，不另起沉重大卡片
+            if check.running || !check.status.isEmpty || (d.recovery == .managed && flow.desktopChecked != nil) {
+                HStack(spacing: 10) {
+                    if check.running {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(
+                            systemName: (flow.desktopChecked != nil || check.status.contains("已响应"))
+                                ? "desktopcomputer" : "display"
+                        )
+                        .foregroundStyle(
+                            (flow.desktopChecked != nil || check.status.contains("已响应"))
+                                ? .green : .secondary)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        if d.recovery == .managed, let t = flow.desktopChecked {
+                            Text("屏幕共享已响应 · \(t.formatted(date: .omitted, time: .standard))")
+                                .font(.caption.weight(.medium))
+                            Text("桌面入口 90 秒内有效，请核对远程画面并确认 UU 在线。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text(check.status)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Spacer()
+
+                    if check.running {
+                        Button("停止") { check.stop() }
+                            .font(.caption.weight(.medium))
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(MKTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(MKTheme.border, lineWidth: 1)
+                )
+            }
+        }
+    }
+
+    // MARK: - 异常配置 & 空状态
+
+    private func invalidDeviceCard(_ d: Device) -> some View {
+        SurfaceCard(spacing: 12, tint: .orange) {
+            Label("设备配置不完整", systemImage: "exclamationmark.triangle.fill")
+                .font(.headline)
+                .foregroundStyle(.orange)
+            Text("当前设备的地址、账户或主机指纹有误，请编辑修正后再连接。")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            PrimaryActionButton(title: "编辑设备配置", systemImage: "pencil") {
+                reset()
+                openImportInEditor = false
+                draft = d
+            }
+        }
+    }
+
+    private var emptyWelcomeCard: some View {
+        SurfaceCard(spacing: 16, padding: 24) {
+            VStack(alignment: .leading, spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(MKTheme.heroGradient)
+                        .frame(width: 56, height: 56)
+                    Image(systemName: "macmini.fill")
+                        .font(.title2)
+                        .foregroundStyle(.white)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("添加你的第一台 Mac")
+                        .font(.title2.bold())
+                    Text("在目标 Mac 启用「远程登录」并核对 SSH 主机指纹，配好一条线路即可一键解锁或远程重启。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+
+                VStack(spacing: 10) {
+                    PrimaryActionButton(title: "手动添加设备", systemImage: "plus") {
+                        openImportInEditor = false
+                        draft = Device(name: "Mac mini")
+                    }
+                    Button {
+                        openImportInEditor = true
+                        draft = Device()
+                    } label: {
+                        Label("扫码或粘贴导入已有设备", systemImage: "qrcode.viewfinder")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                    }
+                    .mkGlassButtonStyle()
+                    .controlSize(.large)
+                }
+            }
+        }
+    }
+
+    // MARK: - 辅助逻辑与原有安全操作
+
+    private var stepTitle: String {
+        switch flow.stage {
+        case .checking: return "正在检查目标 Mac"
+        case .restarting: return "正在发送重启请求"
+        case .recovering: return "等待目标重新上线"
+        case .authorizing: return "目标可达，等待本机确认"
+        case .sending: return "正在提交，请勿重复操作"
+        case .saving: return "正在保存本机记录"
+        case .waiting: return "等待连接目标网络"
+        default: return "准备连接"
+        }
+    }
+
+    private var isPhone: Bool {
+        #if os(iOS)
+            return true
+        #else
+            return false
+        #endif
+    }
+
+    private var desktopButton: String {
+        isPhone ? "用 Jump Desktop 查看登录窗口" : "打开系统屏幕共享"
+    }
+
+    private func syncDefaultTab(for d: Device?) {
+        guard let d else { return }
+        if flow.evidence == .locked || !d.hasReceiver || d.recovery == .untested {
+            actionTab = .unlock
+        } else {
+            actionTab = .restart
+        }
+    }
+
+    private func openDesktop(_ d: Device) {
+        if d.recovery == .managed {
+            guard flow.mayOpen(d), let url = d.desktopURL(isPhone: isPhone) else {
+                flow.report("请先点「仅检查状态」重新核验主机和屏幕共享。")
+                return
+            }
+            openURL(url) { ok in
+                if !ok {
+                    Task { @MainActor in
+                        guard flow.library.current == d else { return }
+                        flow.report("无法打开桌面客户端。请确认已安装客户端，或在受信任的应用中手动连接。")
+                    }
+                }
+            }
+        } else {
+            #if os(macOS)
+                if let url = URL(string: "vnc://" + d.endpoint), !NSWorkspace.shared.open(url) {
+                    flow.report("请在屏幕共享 App 中打开 \(d.endpoint)。")
+                }
+            #endif
+        }
+    }
+
+    private func revokeDrill(_ d: Device) {
+        var next = d
+        next.registeredBoot = nil
+        next.observedReturn = nil
+        next.drillAt = nil
+        next.drillRoute = nil
+        _ = update(next)
+    }
+
+    private func reset() {
+        password = ""
+        save = false
+        focused = false
+        manual = false
+    }
+
+    private func start(quick: Bool) {
+        guard phase == .active else { return }
+        focused = false
+        flow.begin(quick: quick, save: save) { password }
+    }
+
+    private func update(_ input: Device) -> Bool {
+        var d = input
+        var next = flow.library
+        guard !flow.busy, d.valid else { return false }
+        if let old = next.devices.first(where: { $0.id == d.id }) {
+            if flow.pending != nil
+                && (old.account != d.account || old.host != d.host || old.relay != d.relay
+                    || old.receiverKey != d.receiverKey || old.recovery != d.recovery)
+            {
+                return false
+            }
+            if !old.samePlan(d) {
+                d.registeredBoot = nil
+                d.observedReturn = nil
+                d.drillAt = nil
+                d.drillRoute = nil
+            }
+            if old.account != d.account || old.host != d.host || old.relay != d.relay {
+                d.lastVerifiedRoute = nil
+                d.verifiedAt = nil
+                d.automaticRoute = false
+            }
+            d.identityBlocked = old.identityBlocked
+            guard d.valid else { return false }
+            if old.saved && old.account != d.account {
+                guard Vault.forget(old) else { return false }
+                d.saved = false
+            }
+        }
+        reset()
+        next.put(d)
+        return flow.replace(next)
+    }
+
+    private func forget(_ d: Device) {
+        guard !flow.busy else { return }
+        guard Vault.forget(d) else {
+            flow.report("删除失败，请检查钥匙串权限。")
+            return
+        }
+        var changed = d
+        changed.saved = false
+        if update(changed) { flow.report("已移除本机快捷解锁记录。") }
+    }
+
+    private func deleteSelected() {
+        guard let d = flow.library.current, !flow.busy else { return }
+        guard flow.pending == nil else {
+            flow.report("请先核实并结束未决操作。")
+            return
+        }
+        guard Pairing.forget(d) else {
+            flow.report("未能删除本机配对记录。")
+            return
+        }
+        guard !d.saved || Vault.forget(d) else {
+            flow.report("未能移除钥匙串项目。保留设备以便重试。")
+            return
+        }
+        var next = flow.library
+        next.devices.removeAll { $0.id == d.id }
+        next.selected = next.devices.first?.id
+        reset()
+        flow.replace(next)
+    }
+}

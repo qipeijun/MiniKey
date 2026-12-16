@@ -1,0 +1,13 @@
+.DS_Store
+.scratch/
+xcuserdata/
+build/
+DerivedData/
+*.xcuserstate
+*.a
+
+Identity.local.xcconfig
+*.p12
+*.mobileprovision
+*.provisionprofile
+.env

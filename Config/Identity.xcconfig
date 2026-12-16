@@ -1,0 +1,5 @@
+// Set your own reverse-DNS application ID and Apple development team for both targets.
+MINI_APP_ID = local.minikey.personal
+// DEVELOPMENT_TEAM = ABCDE12345
+
+#include? "Identity.local.xcconfig"

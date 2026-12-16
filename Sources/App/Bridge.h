@@ -1,0 +1,17 @@
+#pragma once
+int MKValid(const char *host, const char *user, const char *pin);
+int MKUnlock(const char *host, const char *user, const char *pin, const char *password);
+int MKAddress(const char *host, int mapped);
+int MKScreenReady(const char *host);
+int MKNewCheck(void);
+void MKCancelCheck(int id);
+int MKCheck(int id, const char *host, const char *pin);
+int MKReceiverStart(int managed, const char *marker, const char *host,const char *controller, const unsigned char *seed,int n);
+int MKReceiverState(int stop);
+// 1 表示已停止接收，0 表示已有待处理的重启请求，必须中止更新。
+int MKStopForUpdate(void);
+int MKReceiverCheck(const char *host,const char *peer);
+int MKRequestRestart(int managed, const char *marker, const char *host,const char *peer,const unsigned char *seed,int n);
+int MKBootStage(const char *host, const char *user, const char *pin);
+int MKLocalInterface(const char *host);
+int MKReceiverMarker(int managed, const char *host, const char *peer, unsigned char *out, int n);

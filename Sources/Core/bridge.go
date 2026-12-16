@@ -1,0 +1,107 @@
+package main
+
+import "C"
+import "unsafe"
+
+//export MKValid
+func MKValid(host, user, pin *C.char) C.int {
+	if valid(C.GoString(host), C.GoString(user), C.GoString(pin)) {
+		return 1
+	}
+	return 0
+}
+
+//export MKUnlock
+func MKUnlock(host, user, pin, password *C.char) C.int {
+	return C.int(unlock(C.GoString(host), C.GoString(user), C.GoString(pin), C.GoString(password)))
+}
+
+//export MKAddress
+func MKAddress(host *C.char, mapped C.int) C.int {
+	if internalAddress(C.GoString(host), mapped == 1) {
+		return 1
+	}
+	return 0
+}
+
+//export MKScreenReady
+func MKScreenReady(host *C.char) C.int {
+	if screenReady(C.GoString(host)) {
+		return 1
+	}
+	return 0
+}
+func main() {}
+
+//export MKNewCheck
+func MKNewCheck() C.int { return C.int(newProbe()) }
+
+//export MKCancelCheck
+func MKCancelCheck(id C.int) { cancelProbe(int32(id)) }
+
+//export MKCheck
+func MKCheck(id C.int, host, pin *C.char) C.int {
+	return C.int(runProbe(int32(id), C.GoString(host), C.GoString(pin)))
+}
+
+//export MKReceiverStart
+func MKReceiverStart(managed C.int, marker, host, controller *C.char, seed *C.uchar, n C.int) C.int {
+	if seed == nil || n != 32 {
+		return 0
+	}
+	b := C.GoBytes(unsafe.Pointer(seed), n)
+	defer clear(b)
+	return C.int(enableReceiver(C.GoString(host), C.GoString(controller), b, managed == 1, C.GoString(marker)))
+}
+
+//export MKStopForUpdate
+func MKStopForUpdate() C.int {
+	if stopForUpdate() {
+		return 1
+	}
+	return 0
+}
+
+//export MKReceiverState
+func MKReceiverState(stop C.int) C.int { return C.int(receiverState(stop != 0)) }
+
+//export MKReceiverCheck
+func MKReceiverCheck(host, peer *C.char) C.int {
+	return C.int(contactReceiver(C.GoString(host), C.GoString(peer), nil, false, ""))
+}
+
+//export MKRequestRestart
+func MKRequestRestart(managed C.int, marker, host, peer *C.char, seed *C.uchar, n C.int) C.int {
+	if seed == nil || n != 32 {
+		return requestDenied
+	}
+	b := C.GoBytes(unsafe.Pointer(seed), n)
+	defer clear(b)
+	return C.int(contactReceiver(C.GoString(host), C.GoString(peer), b, managed == 1, C.GoString(marker)))
+}
+
+//export MKBootStage
+func MKBootStage(host, user, pin *C.char) C.int {
+	return C.int(bootStage(C.GoString(host), C.GoString(user), C.GoString(pin)))
+}
+
+//export MKLocalInterface
+func MKLocalInterface(host *C.char) C.int {
+	if hasLocalIPv4(C.GoString(host)) {
+		return 1
+	}
+	return 0
+}
+
+//export MKReceiverMarker
+func MKReceiverMarker(managed C.int, host, peer *C.char, out *C.uchar, n C.int) C.int {
+	if out == nil || n != 32 {
+		return 0
+	}
+	value := bootMarker(C.GoString(host), C.GoString(peer), managed == 1)
+	if len(value) != 32 {
+		return 0
+	}
+	copy(unsafe.Slice((*byte)(unsafe.Pointer(out)), 32), value)
+	return 1
+}
