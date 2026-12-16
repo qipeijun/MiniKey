@@ -554,14 +554,21 @@ import SwiftUI
         var body: some View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    statusOverviewCard
-
-                    if !service.failed {
-                        if service.config == nil || editingAddress { listenerSetupCard }
-                        if !editingAddress { trustedPeersCard }
+                    if service.config == nil && !service.failed {
+                        trustedPeersCard
+                        if !service.warning.isEmpty {
+                            Label(service.warning, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                        }
+                        DisclosureGroup("连接方式 · " + route.title) {
+                            listenerSetupCard
+                        }
+                    } else {
+                        statusOverviewCard
+                        if !service.failed {
+                            if editingAddress { listenerSetupCard } else { trustedPeersCard }
+                        }
                     }
-
-                    LoginTools()
+                    DisclosureGroup("登录与启动设置") { LoginTools() }
                 }
                 .frame(maxWidth: 580)
                 .padding(.horizontal, 20)
@@ -835,7 +842,7 @@ import SwiftUI
 
         private var listenerSetupCard: some View {
             SurfaceCard(spacing: 12) {
-                Label(editingAddress ? "更新地址 · 保留原配对" : "1. 手机怎么连接这台 Mac？", systemImage: "network")
+                Label(editingAddress ? "更新地址 · 保留原配对" : "手机怎么连接这台 Mac？", systemImage: "network")
                     .font(.headline)
                 routePicker
                 if service.config == nil {
@@ -972,7 +979,7 @@ import SwiftUI
 
             return SurfaceCard(spacing: 14) {
                 HStack {
-                    Label(peers.isEmpty ? "2. 配对手机" : "可信控制端（\(peers.count) / 8）", systemImage: "iphone.and.laptop")
+                    Label(peers.isEmpty ? "连接你的 iPhone" : "可信控制端（\(peers.count) / 8）", systemImage: "iphone.and.laptop")
                         .font(.headline)
                     Spacer()
                     if service.config != nil {
@@ -1039,46 +1046,60 @@ import SwiftUI
                 }
                 if let issue = addressProblem {
                     Text(issue).font(.callout).foregroundStyle(.orange)
+                    if service.config == nil { Text("请展开下方「连接方式」检查网络。").font(.caption) }
                 } else if !pendingKey.isEmpty, let token = invite?.token {
-                    Text("请核对 iPhone 上的配对码").font(.headline)
-                    Text(Pairing.comparisonCode(pendingKey, token: token))
-                        .font(.title.monospaced().bold()).textSelection(.enabled)
-                    Text("一致时才允许。这台手机可以请求正常重启，直到你撤销配对。")
-                    TextField("iPhone（可选备注）", text: $name)
-                    HStack {
-                        Button("允许这台手机") {
-                            guard readPendingKey() == pendingKey else { closeInvite(); return }
-                            peer = pendingKey
-                            if name.isEmpty { name = "iPhone · " + String(pendingKey.prefix(4)) }
-                            if let grant = candidate { service.enroll(grant) }
-                            else { problem = peerProblem }
-                            peer = ""
-                        }.disabled(service.countdown > 0 || (service.config?.peers.count ?? 0) >= 8)
-                        Button("拒绝", role: .destructive) { closeInvite() }
-                    }
-                } else if let invite, let payload = try? invite.encode() {
-                    HStack(alignment: .center, spacing: 14) {
-                        if invite.fingerprint != nil { QRCodeView(payload: payload, size: 210) }
-                        VStack(alignment: .leading, spacing: 8) {
-                            if invite.fingerprint != nil {
-                                Text("iPhone 打开归航 → 扫码配对 Mac").font(.headline)
-                                Text("2 分钟内有效，收到申请后在此核对配对码。")
-                                Button("刷新配对码") { showInvite() }
-                            }
-                            if let pin = invite.fingerprint {
-                                Text(invite.name).textSelection(.enabled)
-                                DisclosureGroup("查看身份信息") {
-                                    Text("\(invite.user) · \(invite.host)").textSelection(.enabled)
-                                    Text(pin).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                                    Text("接收公钥  \(shortKeyPreview(invite.receiver))").font(.caption)
-                                }
-                                Text("请勿分享此码，扫码后仍需你允许。").font(.caption)
-                            } else {
-                                Text("未读到 SSH 主机指纹。请开启「系统设置 → 通用 → 共享 → 远程登录」，再刷新配对码。")
-                                    .foregroundStyle(.orange)
-                                Button("刷新配对码") { showInvite() }
-                            }
+                    VStack(spacing: 16) {
+                        Image(systemName: "iphone").font(.system(size: 44)).foregroundStyle(MKTheme.brand)
+                        Text("是你的 iPhone 吗？").font(.title2.bold())
+                        Text(Pairing.comparisonCode(pendingKey, token: token))
+                            .font(.largeTitle.monospaced().bold()).tracking(3)
+                            .padding(.horizontal, 24).padding(.vertical, 12)
+                            .background(MKTheme.subtleFill, in: RoundedRectangle(cornerRadius: 14))
+                        Text("请确认手机上显示相同的配对码。允许后，这台手机可以请求正常重启，直到你撤销配对。")
+                            .foregroundStyle(.secondary).frame(maxWidth: 340)
+                        if (service.config?.peers.count ?? 0) >= 8 {
+                            Text("已配对 8 台设备，请先撤销不再使用的设备。").foregroundStyle(.orange)
+                        } else {
+                            Button("允许这台手机") {
+                                guard readPendingKey() == pendingKey else { closeInvite(); return }
+                                peer = pendingKey
+                                name = "iPhone · " + String(pendingKey.prefix(4))
+                                if let grant = candidate { service.enroll(grant) } else { problem = peerProblem }
+                                peer = ""
+                            }.mkGlassButtonStyle(prominent: true, tint: MKTheme.brand)
+                                .controlSize(.large)
+                                .disabled(service.countdown > 0)
                         }
+                        Button("拒绝", role: .destructive) { closeInvite() }
+                    }.multilineTextAlignment(.center).frame(maxWidth: .infinity)
+                } else if let invite, let payload = try? invite.encode() {
+                    if let pin = invite.fingerprint {
+                        VStack(spacing: 12) {
+                            Text("用 iPhone 扫描配对").font(.title2.bold())
+                            Text("打开归航，点「扫码配对 Mac」").foregroundStyle(.secondary)
+                            QRCodeView(payload: payload, size: 224)
+                            Text(invite.name).font(.headline)
+                            Text("2 分钟内有效 · 请勿分享").font(.caption).foregroundStyle(.secondary)
+                            Button("刷新配对码") { showInvite() }.buttonStyle(.link)
+                        }.frame(maxWidth: .infinity).padding(.vertical, 6)
+                        DisclosureGroup("查看身份信息") {
+                            Text("\(invite.user) · \(invite.host)").textSelection(.enabled)
+                            Text(pin).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                            Text("接收公钥  \(shortKeyPreview(invite.receiver))").font(.caption)
+                        }
+                    } else {
+                        VStack(spacing: 12) {
+                            Image(systemName: "macwindow.badge.plus").font(.largeTitle).foregroundStyle(MKTheme.brand)
+                            Text("先开启 Mac 远程登录").font(.title2.bold())
+                            Text("打开「系统设置 → 通用 → 共享」，开启「远程登录」。返回后会自动显示二维码。")
+                                .foregroundStyle(.secondary)
+                            Button("打开共享设置") {
+                                if let url = URL(string: "x-apple.systempreferences:com.apple.Sharing-Settings.extension") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }.mkGlassButtonStyle(prominent: true, tint: MKTheme.brand)
+                            Button("重新检查") { showInvite() }.buttonStyle(.link)
+                        }.multilineTextAlignment(.center).frame(maxWidth: .infinity).padding(.vertical, 18)
                     }
                 } else {
                     Button(problem.isEmpty ? "显示配对码" : "重新生成配对码", systemImage: "qrcode") {

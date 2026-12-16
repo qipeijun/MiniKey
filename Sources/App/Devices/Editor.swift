@@ -19,6 +19,8 @@ private extension Device {
 
     @State private var invite: PairingInvite?
     @State private var confirmedOnMac = false
+    @State private var showingCode = false
+    @State private var paired = false
     @State private var submitting = false
     @State private var startAfterScan = false
     @State private var pairingNote = ""
@@ -76,8 +78,10 @@ private extension Device {
                 .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-                if invite == nil || confirmedOnMac {
+                if !paired {
+                    ToolbarItem(placement: .cancellationAction) { Button("取消") { stopPairing(); dismiss() } }
+                }
+                if invite == nil || (confirmedOnMac && !paired) {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("保存") {
                             if onSave(draft.trimmed) { dismiss() } else { failed = true }
@@ -114,7 +118,7 @@ private extension Device {
             }
             #if os(iOS)
                 .sheet(isPresented: $scanTransfer, onDismiss: connectAfterScan) {
-                    scannerSheet(title: "扫描 Mac 配对码或设备迁移码") { payload in
+                    scannerSheet(title: "扫码配对 Mac") { payload in
                         scanTransfer = false
                         badTransfer = false
                         if let value = PairingInvite.decode(payload) {
@@ -211,16 +215,24 @@ private extension Device {
     private func stopPairing() {
         pairingJob?.cancel()
         pairingJob = nil
+        showingCode = false
         submitting = false
     }
 
     private func submitPairing(_ value: PairingInvite) {
         guard !submitting, phase == .active, draft.trimmed.valid else { return }
+        showingCode = false
+        failed = false
         let scanned = draft.trimmed
         submitting = true
         pairingNote = "正在核对 Mac 身份"
         pairingJob = Task {
-            defer { if !Task.isCancelled { submitting = false } }
+            defer {
+                if !Task.isCancelled {
+                    submitting = false
+                    showingCode = false
+                }
+            }
             let verified = await TargetVerifier().verify(scanned)
             guard !Task.isCancelled else { return }
             guard verified == .verified else {
@@ -252,7 +264,7 @@ private extension Device {
                     pairingNote = "Mac 已确认授权"
                     if onSave(target) {
                         UserDefaults.standard.removeObject(forKey: target.pendingPairingReference)
-                        dismiss()
+                        paired = true
                     } else { failed = true }
                     return
                 case .denied:
@@ -263,7 +275,8 @@ private extension Device {
                     return
                 case .waiting:
                     waiting = true
-                    pairingNote = "请在 Mac 上核对下方配对码，一致后点「允许这台手机」。"
+                    showingCode = true
+                    pairingNote = "两边的配对码一致时，在 Mac 上点「允许这台手机」。"
                 case .unknown:
                     if !waiting {
                         pairingNote = "未收到回执，请检查 Mac 是否已升级、正在接收且配对码有效。"
@@ -278,51 +291,71 @@ private extension Device {
     }
 
     @ViewBuilder private func guidedPairing(_ value: PairingInvite) -> some View {
-        Section("核对这台 Mac") {
-            LabeledContent(value.name, value: value.route.title)
-            if devices.contains(where: { $0.id == draft.id }) {
-                Text("已识别原设备，验证通过后更新连接信息。").font(.caption)
-            }
-            if let name = value.magicDNS {
-                Label("支持自动换址 · " + name, systemImage: "checkmark.circle")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            if value.route == .relay {
-                TextField("节点小宝映射 IP", text: $draft.relay)
-                    .disabled(submitting)
-                    .onChange(of: draft.relay) { _, _ in confirmedOnMac = false }
-                Text("填写节点小宝「自定义组网」中指向这台 Mac 的映射 IP。")
-                    .font(.caption).foregroundStyle(.secondary)
-                if !draft.relay.isEmpty && MKAddress(draft.trimmed.relay, 1) != 1 {
-                    Text("映射地址无效，请核对私网 IPv4。").foregroundStyle(.orange)
+        Section {
+            VStack(spacing: 18) {
+                Image(systemName: paired ? "checkmark.circle.fill" : "laptopcomputer.and.iphone")
+                    .font(.system(size: 58, weight: .medium))
+                    .foregroundStyle(MKTheme.brand)
+                    .accessibilityHidden(true)
+                VStack(spacing: 6) {
+                    Text(paired ? "配对完成" : (showingCode ? "请在 Mac 上允许" :
+                        (submitting ? "正在连接" : (failed ? "保存失败" : "连接这台 Mac"))))
+                        .font(.title2.bold())
+                    Text(value.name).foregroundStyle(.secondary)
+                }
+                if paired {
+                    Text("这台 iPhone 已获授权。每次重启仍需你单独确认。")
+                    PrimaryActionButton(title: "完成", systemImage: "checkmark") { dismiss() }
+                } else if submitting {
+                    if showingCode, let token = value.token {
+                        Text(Pairing.comparisonCode(publicKey, token: token))
+                            .font(.title.monospaced().bold()).tracking(3)
+                            .padding(.horizontal, 20).padding(.vertical, 12)
+                            .background(MKTheme.subtleFill, in: RoundedRectangle(cornerRadius: 14))
+                    } else { ProgressView() }
+                    Text(pairingNote)
+                } else if value.fingerprint == nil {
+                    Text("请在 Mac 上开启远程登录，再重新扫码。")
+                } else if pairingError {
+                    Text("请检查本机的生物识别设置，再试一次。")
+                } else if !pairingNote.isEmpty && !failed {
+                    Text(pairingNote)
                 }
             }
-            DisclosureGroup("账户、地址与身份信息") {
-                LabeledContent("恢复方式", value: value.mode.title)
-                Text(value.mode.guidance).font(.caption)
-                LabeledContent("登录账户", value: value.user)
-                LabeledContent("Mac 地址", value: value.host)
-                LabeledContent("接收公钥", value: shortKeyPreview(value.receiver))
-                if let pin = value.fingerprint {
-                    Text(pin).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 20)
+            .animation(.easeInOut(duration: 0.2), value: paired)
+        }
+        if !paired && !submitting {
+            Section {
+                if value.route == .relay {
+                    TextField("节点小宝映射 IP", text: $draft.relay)
+                        .disabled(submitting)
+                        .onChange(of: draft.relay) { _, _ in confirmedOnMac = false }
+                    Text("填写节点小宝「自定义组网」中指向这台 Mac 的映射 IP。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if !draft.relay.isEmpty && MKAddress(draft.trimmed.relay, 1) != 1 {
+                        Text("映射地址无效，请核对私网 IPv4。").foregroundStyle(.orange)
+                    }
                 }
-            }
-            if value.fingerprint == nil {
-                Text("请在 Mac 上开启远程登录，刷新配对码后重新扫描。").foregroundStyle(.orange)
-            } else if submitting {
-                HStack { ProgressView(); Text(pairingNote) }
-                if let token = value.token, !publicKey.isEmpty {
-                    Text(Pairing.comparisonCode(publicKey, token: token)).font(.title.monospaced().bold())
-                }
-            } else {
-                if !pairingNote.isEmpty { Text(pairingNote).foregroundStyle(.secondary) }
-                if !confirmedOnMac {
-                    Button(value.token == nil || !publicKey.isEmpty ? "核验配对" : "确认并连接 Mac") {
+                if value.fingerprint != nil && !confirmedOnMac {
+                    PrimaryActionButton(title: pairingNote.isEmpty ? "连接 Mac" : "重新连接",
+                        systemImage: "arrow.right.circle", disabled: !draft.trimmed.valid) {
                         submitPairing(value)
-                    }.disabled(!draft.trimmed.valid)
+                    }
                 }
-                if pairingError {
-                    Text("无法生成公钥，请检查应用签名和生物识别设置。").foregroundStyle(.orange)
+                DisclosureGroup("连接详情") {
+                    LabeledContent("连接方式", value: value.route.title)
+                    if let name = value.magicDNS { LabeledContent("自动换址", value: name) }
+                    LabeledContent("恢复方式", value: value.mode.title)
+                    Text(value.mode.guidance).font(.caption)
+                    LabeledContent("登录账户", value: value.user)
+                    LabeledContent("Mac 地址", value: value.host)
+                    LabeledContent("接收公钥", value: shortKeyPreview(value.receiver))
+                    if let pin = value.fingerprint {
+                        Text(pin).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                    }
                 }
             }
         }
@@ -335,10 +368,8 @@ private extension Device {
                 }
             }
         }
-        Section {
-            if submitting {
-                Button("停止等待") { stopPairing(); pairingNote = "" }
-            } else {
+        if !paired && !submitting {
+            Section {
                 #if os(iOS)
                     Button("重新扫码") { startScanner() }
                     if cameraUnavailable || badTransfer {
@@ -764,6 +795,13 @@ private extension Device {
         private func scannerSheet(title: String, onScan: @escaping (String) -> Void) -> some View {
             NavigationStack {
                 CodeReader(receive: onScan)
+                    .safeAreaInset(edge: .bottom) {
+                        if scanTransfer {
+                            Label("对准 Mac 上归航「接收重启」里的二维码", systemImage: "qrcode.viewfinder")
+                                .font(.callout.weight(.medium))
+                                .padding().frame(maxWidth: .infinity).background(.regularMaterial)
+                        }
+                    }
                     .navigationTitle(title)
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {

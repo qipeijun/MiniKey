@@ -1046,7 +1046,9 @@ import SwiftUI
                 VStack(alignment: .leading, spacing: 6) {
                     Text("添加你的第一台 Mac")
                         .font(.title2.bold())
-                    Text("在目标 Mac 启用「远程登录」并核对 SSH 主机指纹，配好一条线路即可一键解锁或远程重启。")
+                    Text(isPhone
+                        ? "在 Mac 上打开归航，选择「接收重启」。扫描屏幕上的二维码，再到 Mac 上允许配对。"
+                        : "在另一台 Mac 打开归航，选择「接收重启」，展开手动配对后添加这台设备。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
