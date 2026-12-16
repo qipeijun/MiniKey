@@ -255,6 +255,15 @@ struct PairingInvite: Codable {
         return value
     }
 
+    /// 仅对现场邀请自动申请。节点小宝缺少映射或旧版码缺少令牌时保留人工入口。
+    func canConnectAfterScan(_ device: Device) -> Bool {
+        guard let token, ReceiverTrust.validKey(token), let fingerprint,
+            device.receiverKey == receiver, device.pin == fingerprint, device.user == user,
+            device.host == host, device.recovery == mode, RoutePlanner.select(device) == route,
+            device.identityBlocked != true, device.valid else { return false }
+        return route != .relay || !device.relay.isEmpty
+    }
+
     static func validDNS(_ name: String) -> Bool {
         let labels = name.split(separator: ".", omittingEmptySubsequences: false)
         return labels.count == 4 && name.hasSuffix(".ts.net") && labels.allSatisfy { label in

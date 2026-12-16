@@ -20,6 +20,7 @@ private extension Device {
     @State private var invite: PairingInvite?
     @State private var confirmedOnMac = false
     @State private var submitting = false
+    @State private var startAfterScan = false
     @State private var pairingNote = ""
     @State private var pairingJob: Task<Void, Never>?
     @State private var conflict = false
@@ -112,7 +113,7 @@ private extension Device {
                 )
             }
             #if os(iOS)
-                .sheet(isPresented: $scanTransfer) {
+                .sheet(isPresented: $scanTransfer, onDismiss: connectAfterScan) {
                     scannerSheet(title: "扫描 Mac 配对码或设备迁移码") { payload in
                         scanTransfer = false
                         badTransfer = false
@@ -129,7 +130,7 @@ private extension Device {
                         }
                     }
                 }
-                .sheet(isPresented: $scanReceiverKey) {
+                .sheet(isPresented: $scanReceiverKey, onDismiss: connectAfterScan) {
                     scannerSheet(title: "扫描目标 Mac 接收公钥") { payload in
                         scanReceiverKey = false
                         let cleaned = payload.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -161,6 +162,7 @@ private extension Device {
 
     private func beginPairing(_ value: PairingInvite) {
         stopPairing()
+        startAfterScan = false
         if devices.contains(where: { $0.id == draft.id }), let receiver = draft.receiverKey,
             receiver != value.receiver {
             conflict = true
@@ -182,12 +184,20 @@ private extension Device {
         }
         conflict = false
         draft = merged
+        startAfterScan = value.canConnectAfterScan(merged)
         invite = value
         pairingNote = ""
         publicKey = ""
         pairingError = false
         confirmedOnMac = false
         failed = false
+    }
+
+    // 等扫码页关闭再触发系统授权，避免相机与生物识别同时占用前台。
+    private func connectAfterScan() {
+        guard startAfterScan, let invite, phase == .active else { return }
+        startAfterScan = false
+        submitPairing(invite)
     }
 
     private func generateControllerKey() {
@@ -206,22 +216,30 @@ private extension Device {
 
     private func submitPairing(_ value: PairingInvite) {
         guard !submitting, phase == .active, draft.trimmed.valid else { return }
-        if publicKey.isEmpty { generateControllerKey() }
-        guard !publicKey.isEmpty else { return }
-        let target = draft.trimmed
-        if !devices.contains(where: { $0.id == target.id }) {
-            UserDefaults.standard.set(target.id.uuidString, forKey: target.pendingPairingReference)
-        }
+        let scanned = draft.trimmed
         submitting = true
         pairingNote = "正在核对 Mac 身份"
         pairingJob = Task {
             defer { if !Task.isCancelled { submitting = false } }
-            let verified = await TargetVerifier().verify(target)
+            let verified = await TargetVerifier().verify(scanned)
             guard !Task.isCancelled else { return }
             guard verified == .verified else {
                 pairingNote = verified == .mismatch ? "SSH 指纹不符，已停止配对。"
                     : "无法验证 Mac，请检查远程登录、所选网络和本地网络权限。"
                 return
+            }
+            guard phase != .background, draft.trimmed == scanned else { return }
+            if publicKey.isEmpty {
+                if let cached = scanned.controllerKey, ReceiverTrust.validKey(cached) {
+                    publicKey = cached
+                } else {
+                    generateControllerKey()
+                }
+            }
+            guard !publicKey.isEmpty else { pairingNote = ""; return }
+            let target = draft.trimmed
+            if !devices.contains(where: { $0.id == target.id }) {
+                UserDefaults.standard.set(target.id.uuidString, forKey: target.pendingPairingReference)
             }
             let deadline = ContinuousClock.now.advanced(by: .seconds(120))
             var waiting = false
@@ -351,7 +369,7 @@ private extension Device {
                         .frame(maxWidth: .infinity)
                 }
                 .mkGlassButtonStyle(prominent: true, tint: MKTheme.brand)
-                Text("在 Mac 打开归航 → 接收重启 → 显示配对码。也支持扫描旧设备的迁移码。")
+                Text("在 Mac 打开归航 → 接收重启，用手机扫描配对码。也支持扫描旧设备的迁移码。")
                     .font(.caption).foregroundStyle(.secondary)
                 if cameraUnavailable {
                     Text("相机不可用，请检查相机权限或手动填写。").foregroundStyle(.orange)

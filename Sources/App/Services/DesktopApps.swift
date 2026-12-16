@@ -306,9 +306,15 @@
             }
             .padding(12)
             .background(MKTheme.subtleFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .onChange(of: ip) { _, _ in
+            .task(id: ip) {
+                prepared = false
                 checkedIP = ""
                 message = ""
+                checking = false
+                guard !ip.isEmpty else { return }
+                do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+                guard !checking, checkedIP != ip else { return }
+                await checkSharing(ip)
             }
         }
 
@@ -331,28 +337,30 @@
         }
 
         private func runCheck() {
-            let target = ip
+            Task { await checkSharing(ip) }
+        }
+
+        private func checkSharing(_ target: String) async {
+            guard !checking, !Task.isCancelled else { return }
             prepared = false
             checkedIP = ""
             checking = true
-            Task { @MainActor in
-                let supported = await Task.detached {
-                    guard !target.utf8.contains(0), MKLocalInterface(target) == 1 else {
-                        return 0
-                    }
-                    return MKScreenReady(target) == 1 ? 2 : 1
-                }.value
-                checking = false
-                guard ip == target else { return }
-                switch supported {
-                case 2:
-                    checkedIP = target
-                    message = "当前地址属于本机且屏幕共享已响应，建议先在现场演练。"
-                case 1:
-                    message = "未收到屏幕共享响应，请在系统设置开启「屏幕共享」。"
-                default:
-                    message = "请填写或选择本机已连接的私网接口 IPv4。"
+            let supported = await Task.detached {
+                guard !target.utf8.contains(0), MKLocalInterface(target) == 1 else {
+                    return 0
                 }
+                return MKScreenReady(target) == 1 ? 2 : 1
+            }.value
+            guard !Task.isCancelled, ip == target else { return }
+            checking = false
+            switch supported {
+            case 2:
+                checkedIP = target
+                message = "当前地址属于本机且屏幕共享已响应，建议先在现场演练。"
+            case 1:
+                message = "未收到屏幕共享响应，请在系统设置开启「屏幕共享」。"
+            default:
+                message = "请填写或选择本机已连接的私网接口 IPv4。"
             }
         }
 

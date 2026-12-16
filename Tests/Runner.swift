@@ -781,6 +781,18 @@ extension Runner {
         d.saved = true
         d.controllerKey = controller
         let merged = invite.merging([d])!
+        precondition(invite.canConnectAfterScan(merged))
+        var oldCode = invite
+        oldCode.token = nil
+        precondition(!oldCode.canConnectAfterScan(merged))
+        let relayCode = PairingInvite(name: "test", host: mac.host, user: mac.user,
+            route: .relay, managed: false, receiver: key, fingerprint: mac.pin, token: controller)
+        var relay = relayCode.draft
+        precondition(!relayCode.canConnectAfterScan(relay))
+        relay.relay = "10.1.1.9"
+        precondition(relayCode.canConnectAfterScan(relay))
+        relay.identityBlocked = true
+        precondition(!relayCode.canConnectAfterScan(relay))
         precondition(merged.id == d.id && merged.saved && merged.host == node.ip && merged.controllerKey == controller)
         var other = d
         other.pin = "SHA256:" + String(repeating: "B", count: 43)

@@ -577,6 +577,9 @@ import SwiftUI
                 NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
             ) { _ in
                 autoLogin = SMAppService.mainApp.status == .enabled
+                if let current = invite, current.fingerprint == nil, Self.hostFingerprint() != nil,
+                    addressProblem == nil, !editingAddress, service.countdown == 0,
+                    !service.awaitingSystemRestart { showInvite() }
             }
             .onChange(of: service.config) { _, newConfig in
                 autoLogin = SMAppService.mainApp.status == .enabled
@@ -1041,11 +1044,12 @@ import SwiftUI
                     Text(Pairing.comparisonCode(pendingKey, token: token))
                         .font(.title.monospaced().bold()).textSelection(.enabled)
                     Text("一致时才允许。这台手机可以请求正常重启，直到你撤销配对。")
-                    TextField("手机名称（选填）", text: $name)
+                    TextField("iPhone（可选备注）", text: $name)
                     HStack {
                         Button("允许这台手机") {
                             guard readPendingKey() == pendingKey else { closeInvite(); return }
                             peer = pendingKey
+                            if name.isEmpty { name = "iPhone · " + String(pendingKey.prefix(4)) }
                             if let grant = candidate { service.enroll(grant) }
                             else { problem = peerProblem }
                             peer = ""
@@ -1061,16 +1065,19 @@ import SwiftUI
                                 Text("2 分钟内有效，收到申请后在此核对配对码。")
                                 Button("刷新配对码") { showInvite() }
                             }
-                            Text("\(invite.name) · \(invite.user)\n\(invite.host)").textSelection(.enabled)
                             if let pin = invite.fingerprint {
-                                Text("核对 SSH 指纹").font(.caption).foregroundStyle(.secondary)
-                                Text(pin).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                                Text(invite.name).textSelection(.enabled)
+                                DisclosureGroup("查看身份信息") {
+                                    Text("\(invite.user) · \(invite.host)").textSelection(.enabled)
+                                    Text(pin).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                                    Text("接收公钥  \(shortKeyPreview(invite.receiver))").font(.caption)
+                                }
+                                Text("请勿分享此码，扫码后仍需你允许。").font(.caption)
                             } else {
                                 Text("未读到 SSH 主机指纹。请开启「系统设置 → 通用 → 共享 → 远程登录」，再刷新配对码。")
                                     .foregroundStyle(.orange)
                                 Button("刷新配对码") { showInvite() }
                             }
-                            Text("接收公钥  \(shortKeyPreview(invite.receiver))").font(.caption)
                         }
                     }
                 } else {
@@ -1095,6 +1102,19 @@ import SwiftUI
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+            .task(id: inviteInputs) {
+                // 等网卡选择和地址输入稳定。过期或被拒绝后不自动重开邀请。
+                do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+                guard !Task.isCancelled, invite == nil, !checkingNode, addressProblem == nil,
+                    service.config == nil || service.online, !service.failed, !editingAddress,
+                    service.countdown == 0, !service.awaitingSystemRestart, problem.isEmpty else { return }
+                showInvite()
+            }
+        }
+
+        private var inviteInputs: String {
+            [address, route.rawValue, String(singleMac), String(prepared), String(checkingNode),
+                String(service.online), String(service.config?.paused == true)].joined(separator: "|")
         }
 
         @ViewBuilder private var manualEnrollment: some View {
