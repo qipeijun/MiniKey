@@ -24,15 +24,17 @@ import SwiftUI
             SurfaceCard(spacing: 16) {
                 header(pending)
 
-                if !flow.note.isEmpty {
+                if !flow.note.isEmpty && flow.stage != .restarting && flow.stage != .sending {
                     banner(flow.note, tone: noteTone)
                 }
 
                 VStack(alignment: .leading, spacing: 0) {
                     step1Request(pending)
-                    step2OnlineOrUnlock(pending)
-                    step3Desktop(pending)
-                    step4Verify(pending)
+                    if flow.stage != .restarting && flow.stage != .sending {
+                        step2OnlineOrUnlock(pending)
+                        step3Desktop(pending)
+                        step4Verify(pending)
+                    }
                 }
 
                 Divider()
@@ -105,17 +107,25 @@ import SwiftUI
 
     // MARK: - Step 1: 已发起请求
     private func step1Request(_ pending: RecoveryRecord) -> some View {
-        TimelineRow(state: .completed, isLast: false) {
+        let sending = flow.stage == .restarting || flow.stage == .sending
+        let acknowledged = pending.action == .restart
+            ? pending.acknowledged : (pending.receipt == Outcome.normal.rawValue || pending.receipt == Outcome.unlocked.rawValue)
+        return TimelineRow(state: sending ? .active : (acknowledged ? .completed : .attention), isLast: false) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(pending.headline)
-                    .font(.subheadline.weight(.semibold))
+                if sending {
+                    ProgressView(flow.stage == .restarting ? "正在发送重启请求，等待回执…" : "正在提交解锁请求…")
+                        .controlSize(.small)
+                } else {
+                    Text(pending.headline)
+                        .font(.subheadline.weight(.semibold))
+                }
                 if let restartAt = pending.restartAt {
                     Text(
                         "前次重启 · \(restartAt.formatted(date: .omitted, time: .standard)) · \(pending.restartRoute?.title ?? "")"
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                } else if pending.action == .restart {
+                } else if pending.action == .restart && pending.acknowledged {
                     Text("目标端约有 10 秒可取消，未保存的文稿可能暂停重启。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -132,7 +142,7 @@ import SwiftUI
     // MARK: - Step 2: 等待上线或解锁 FileVault
     private func step2OnlineOrUnlock(_ pending: RecoveryRecord) -> some View {
         let unlockedOrSystem =
-            flow.evidence == .system || pending.returned != nil
+            (flow.online() && pending.action != .restart) || pending.returned != nil
             || flow.outcome == .unlocked || flow.outcome == .normal
         let state: TimelineNodeState =
             unlockedOrSystem ? .completed : (flow.evidence == .locked ? .attention : .active)
@@ -151,7 +161,7 @@ import SwiftUI
                 }
 
                 if let evidence = flow.evidence {
-                    Text(evidence.title)
+                    Text(flow.statusExpired ? "上次检查：\(evidence.title)" : evidence.title)
                         .font(.caption)
                         .foregroundStyle(evidence == .locked ? .orange : .secondary)
                 }
@@ -188,6 +198,7 @@ import SwiftUI
                     MKGlassContainer(spacing: 8) {
                         HStack(spacing: 8) {
                             Button("仅检查状态") { flow.inspect() }
+                                .disabled(flow.coolingDown)
                                 .mkGlassButtonStyle()
                                 .controlSize(.small)
                             Button("等待重新上线") { flow.inspect(wait: true) }
@@ -207,8 +218,11 @@ import SwiftUI
     }
 
     private func step2Title(_ pending: RecoveryRecord) -> String {
+        if flow.statusExpired { return "状态已过期，请复查" }
         if flow.evidence == .locked { return "等待 FileVault 磁盘解锁" }
-        if flow.evidence == .system { return "目标已上线（macOS 运行中）" }
+        if flow.online() {
+            return pending.action == .restart ? "接收端在线，重启结果待核实" : "接收端在线"
+        }
         return pending.action == .restart ? "等待目标重启与上线" : "核实磁盘解锁状态"
     }
 
@@ -254,7 +268,7 @@ import SwiftUI
             PrimaryActionButton(
                 title: quick ? "解锁磁盘 · \(Vault.label)" : "检查并解锁磁盘",
                 systemImage: quick ? "faceid" : "lock.open",
-                disabled: !quick && password.isEmpty
+                disabled: flow.coolingDown || (!quick && password.isEmpty)
             ) {
                 onUnlock(quick)
             }
@@ -438,7 +452,14 @@ import SwiftUI
 // MARK: - 时间轴节点样式
 
 private enum TimelineNodeState {
-    case completed, active, attention, pending
+    /// 此步骤已有确认结果。
+    case completed
+    /// 此步骤正在进行。
+    case active
+    /// 结果待核实或需要用户操作。
+    case attention
+    /// 尚未开始。
+    case pending
 
     var color: Color {
         switch self {
@@ -662,6 +683,7 @@ private struct TimelineRow<Content: View>: View {
                 .foregroundStyle(.secondary)
             HStack(spacing: 10) {
                 Button("仅检查状态") { flow.inspect() }
+                                .disabled(flow.coolingDown)
                     .buttonStyle(.bordered)
                     .disabled(flow.busy)
                 Button("登记已完成的演练") {

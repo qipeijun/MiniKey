@@ -1,13 +1,31 @@
 import CoreImage
+import CryptoKit
 import CoreImage.CIFilterBuiltins
 import SwiftUI
+
+private extension Device {
+    var pendingPairingReference: String {
+        let identity = [receiverKey ?? "", pin, user].joined(separator: "|")
+        return "pairing.pending." + Data(SHA256.hash(data: Data(identity.utf8))).base64EncodedString()
+    }
+}
 
 @MainActor struct Editor: View {
     @Environment(\.dismiss) private var dismiss
     @State var draft: Device
     var openImportByDefault: Bool = false
+    var devices: [Device] = []
     let onSave: (Device) -> Bool
 
+    @State private var invite: PairingInvite?
+    @State private var confirmedOnMac = false
+    @State private var submitting = false
+    @State private var pairingNote = ""
+    @State private var pairingJob: Task<Void, Never>?
+    @State private var conflict = false
+    @Environment(\.scenePhase) private var phase
+    @State private var cameraUnavailable = false
+    @State private var openedScanner = false
     @State private var importExpanded = false
     @State private var failed = false
     @State private var publicKey = ""
@@ -22,14 +40,23 @@ import SwiftUI
     var body: some View {
         NavigationStack {
             Form {
-                if draft.pin.isEmpty && draft.user.isEmpty {
-                    importSection
+                if let invite {
+                    guidedPairing(invite)
+                } else {
+                    if draft.pin.isEmpty && draft.user.isEmpty {
+                        importSection
+                    }
+                    basicIdentitySection
+                    routeSection
+                    pairingSection
                 }
 
-                basicIdentitySection
-                routeSection
-                pairingSection
-
+                if conflict {
+                    Section {
+                        Text("已保存的 Mac 身份、账户或模式不一致。请先核对原设备，未覆盖配对。")
+                            .foregroundStyle(.orange)
+                    }
+                }
                 if failed {
                     Section {
                         Label("无法保存，请先结束未决操作，并检查本机存储或钥匙串权限。", systemImage: "exclamationmark.triangle.fill")
@@ -43,24 +70,39 @@ import SwiftUI
             #if os(iOS)
                 .textInputAutocapitalization(.never)
             #endif
-            .navigationTitle(draft.pin.isEmpty && draft.user.isEmpty ? "添加设备" : "设备设置")
+            .navigationTitle(invite != nil ? "配对 Mac" : (draft.pin.isEmpty && draft.user.isEmpty ? "添加设备" : "设备设置"))
             #if os(iOS)
                 .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        if onSave(draft.trimmed) { dismiss() } else { failed = true }
+                if invite == nil || confirmedOnMac {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("保存") {
+                            if onSave(draft.trimmed) { dismiss() } else { failed = true }
+                        }
+                        .fontWeight(.semibold)
+                        .disabled(
+                            !draft.trimmed.valid || (invite != nil && (!confirmedOnMac || publicKey.isEmpty))
+                                || (!(draft.receiverKey ?? "").isEmpty && !draft.hasReceiver))
                     }
-                    .fontWeight(.semibold)
-                    .disabled(
-                        !draft.trimmed.valid
-                            || (!(draft.receiverKey ?? "").isEmpty && !draft.hasReceiver))
+                }
+            }
+            .onDisappear { stopPairing() }
+            .onChange(of: phase) { _, state in
+                if state == .background && submitting {
+                    stopPairing()
+                    pairingNote = "已暂停，返回后可重新核验授权。"
                 }
             }
             .onAppear {
-                if openImportByDefault { importExpanded = true }
+                guard openImportByDefault, !openedScanner else { return }
+                openedScanner = true
+                #if os(iOS)
+                    startScanner()
+                #else
+                    importExpanded = true
+                #endif
             }
             .sheet(isPresented: $showControllerQR) {
                 KeyQRCard(
@@ -71,11 +113,16 @@ import SwiftUI
             }
             #if os(iOS)
                 .sheet(isPresented: $scanTransfer) {
-                    scannerSheet(title: "扫描设备资料") { payload in
+                    scannerSheet(title: "扫描 Mac 配对码或设备迁移码") { payload in
                         scanTransfer = false
-                        if let d = DeviceTransfer.draft(from: payload) {
+                        badTransfer = false
+                        if let value = PairingInvite.decode(payload) {
+                            beginPairing(value)
+                        } else if let d = DeviceTransfer.draft(from: payload) {
                             draft = d
-                            badTransfer = false
+                            invite = nil
+                            publicKey = ""
+                            confirmedOnMac = false
                             importExpanded = false
                         } else {
                             badTransfer = true
@@ -86,7 +133,18 @@ import SwiftUI
                     scannerSheet(title: "扫描目标 Mac 接收公钥") { payload in
                         scanReceiverKey = false
                         let cleaned = payload.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if ReceiverTrust.validKey(cleaned) {
+                        if let value = PairingInvite.decode(cleaned) {
+                            if draft.pin.isEmpty && draft.user.isEmpty {
+                                beginPairing(value)
+                            } else if draft.receiverKey == value.receiver || draft.receiverKey == nil,
+                                draft.user == value.user, draft.pin == value.fingerprint,
+                                draft.recovery == value.mode {
+                                beginPairing(value)
+                                badReceiverQR = false
+                            } else {
+                                badReceiverQR = true
+                            }
+                        } else if ReceiverTrust.validKey(cleaned) {
                             draft.receiverKey = cleaned
                             badReceiverQR = false
                         } else {
@@ -101,28 +159,208 @@ import SwiftUI
         #endif
     }
 
+    private func beginPairing(_ value: PairingInvite) {
+        stopPairing()
+        if devices.contains(where: { $0.id == draft.id }), let receiver = draft.receiverKey,
+            receiver != value.receiver {
+            conflict = true
+            return
+        }
+        let current = draft.receiverKey == value.receiver && !draft.pin.isEmpty ? [draft] : []
+        let saved = devices.contains { $0.receiverKey == value.receiver }
+        guard var merged = value.merging(saved ? devices : current) else {
+            conflict = true
+            return
+        }
+        // 扫码后关闭页面或应用被中断，下一次仍使用同一条钥匙串记录。
+        if !saved, value.fingerprint != nil {
+            let ref = merged.pendingPairingReference
+            if let raw = UserDefaults.standard.string(forKey: ref), let id = UUID(uuidString: raw),
+                !devices.contains(where: { $0.id == id }) {
+                merged.id = id
+            }
+        }
+        conflict = false
+        draft = merged
+        invite = value
+        pairingNote = ""
+        publicKey = ""
+        pairingError = false
+        confirmedOnMac = false
+        failed = false
+    }
+
+    private func generateControllerKey() {
+        do {
+            publicKey = try Pairing.publicKey(controller: draft)
+            draft.controllerKey = publicKey
+            pairingError = false
+        } catch { pairingError = true }
+    }
+
+    private func stopPairing() {
+        pairingJob?.cancel()
+        pairingJob = nil
+        submitting = false
+    }
+
+    private func submitPairing(_ value: PairingInvite) {
+        guard !submitting, phase == .active, draft.trimmed.valid else { return }
+        if publicKey.isEmpty { generateControllerKey() }
+        guard !publicKey.isEmpty else { return }
+        let target = draft.trimmed
+        if !devices.contains(where: { $0.id == target.id }) {
+            UserDefaults.standard.set(target.id.uuidString, forKey: target.pendingPairingReference)
+        }
+        submitting = true
+        pairingNote = "正在核对 Mac 身份"
+        pairingJob = Task {
+            defer { if !Task.isCancelled { submitting = false } }
+            let verified = await TargetVerifier().verify(target)
+            guard !Task.isCancelled else { return }
+            guard verified == .verified else {
+                pairingNote = verified == .mismatch ? "SSH 指纹不符，已停止配对。"
+                    : "无法验证 Mac，请检查远程登录、所选网络和本地网络权限。"
+                return
+            }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(120))
+            var waiting = false
+            repeat {
+                let state = await target.pairingState(token: value.token ?? "")
+                guard !Task.isCancelled, phase != .background else { return }
+                switch state {
+                case .allowed:
+                    confirmedOnMac = true
+                    pairingNote = "Mac 已确认授权"
+                    if onSave(target) {
+                        UserDefaults.standard.removeObject(forKey: target.pendingPairingReference)
+                        dismiss()
+                    } else { failed = true }
+                    return
+                case .denied:
+                    pairingNote = "未获授权。请在 Mac 刷新配对码后重新扫描。"
+                    return
+                case .changed:
+                    pairingNote = "接收端身份不符，已停止配对。"
+                    return
+                case .waiting:
+                    waiting = true
+                    pairingNote = "请在 Mac 上核对下方配对码，一致后点「允许这台手机」。"
+                case .unknown:
+                    if !waiting {
+                        pairingNote = "未收到回执，请检查 Mac 是否已升级、正在接收且配对码有效。"
+                        return
+                    }
+                    pairingNote = "正在等待 Mac 恢复接收"
+                }
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            } while ContinuousClock.now < deadline
+            pairingNote = "等待超时。若已在 Mac 确认，请重新核验。"
+        }
+    }
+
+    @ViewBuilder private func guidedPairing(_ value: PairingInvite) -> some View {
+        Section("核对这台 Mac") {
+            LabeledContent(value.name, value: value.route.title)
+            if devices.contains(where: { $0.id == draft.id }) {
+                Text("已识别原设备，验证通过后更新连接信息。").font(.caption)
+            }
+            if let name = value.magicDNS {
+                Label("支持自动换址 · " + name, systemImage: "checkmark.circle")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if value.route == .relay {
+                TextField("节点小宝映射 IP", text: $draft.relay)
+                    .disabled(submitting)
+                    .onChange(of: draft.relay) { _, _ in confirmedOnMac = false }
+                Text("填写节点小宝「自定义组网」中指向这台 Mac 的映射 IP。")
+                    .font(.caption).foregroundStyle(.secondary)
+                if !draft.relay.isEmpty && MKAddress(draft.trimmed.relay, 1) != 1 {
+                    Text("映射地址无效，请核对私网 IPv4。").foregroundStyle(.orange)
+                }
+            }
+            DisclosureGroup("账户、地址与身份信息") {
+                LabeledContent("恢复方式", value: value.mode.title)
+                Text(value.mode.guidance).font(.caption)
+                LabeledContent("登录账户", value: value.user)
+                LabeledContent("Mac 地址", value: value.host)
+                LabeledContent("接收公钥", value: shortKeyPreview(value.receiver))
+                if let pin = value.fingerprint {
+                    Text(pin).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                }
+            }
+            if value.fingerprint == nil {
+                Text("请在 Mac 上开启远程登录，刷新配对码后重新扫描。").foregroundStyle(.orange)
+            } else if submitting {
+                HStack { ProgressView(); Text(pairingNote) }
+                if let token = value.token, !publicKey.isEmpty {
+                    Text(Pairing.comparisonCode(publicKey, token: token)).font(.title.monospaced().bold())
+                }
+            } else {
+                if !pairingNote.isEmpty { Text(pairingNote).foregroundStyle(.secondary) }
+                if !confirmedOnMac {
+                    Button(value.token == nil || !publicKey.isEmpty ? "核验配对" : "确认并连接 Mac") {
+                        submitPairing(value)
+                    }.disabled(!draft.trimmed.valid)
+                }
+                if pairingError {
+                    Text("无法生成公钥，请检查应用签名和生物识别设置。").foregroundStyle(.orange)
+                }
+            }
+        }
+        if !publicKey.isEmpty && !submitting && !confirmedOnMac {
+            Section {
+                DisclosureGroup("手动配对") {
+                    Text("在 Mac「接收重启」的手动配对中粘贴公钥，确认后返回核验。")
+                    CopyButton(text: publicKey, title: "复制手机公钥")
+                    Text(publicKey).font(.caption.monospaced()).textSelection(.enabled)
+                }
+            }
+        }
+        Section {
+            if submitting {
+                Button("停止等待") { stopPairing(); pairingNote = "" }
+            } else {
+                #if os(iOS)
+                    Button("重新扫码") { startScanner() }
+                    if cameraUnavailable || badTransfer {
+                        Text(cameraUnavailable ? "无法使用相机，请检查相机权限。" : "未识别到有效的配对码，请重试。")
+                            .foregroundStyle(.orange)
+                    }
+                #endif
+                Button("返回手动添加") {
+                    draft = Device()
+                    publicKey = ""
+                    invite = nil
+                    confirmedOnMac = false
+                    pairingError = false
+                    failed = false
+                    conflict = false
+                }
+            }
+        }
+    }
+
     // MARK: - 1. 快速导入
 
     private var importSection: some View {
         Section {
-            DisclosureGroup("从另一台控制端导入", isExpanded: $importExpanded) {
+            #if os(iOS)
+                Button { startScanner() } label: {
+                    Label("扫码配对 Mac", systemImage: "qrcode.viewfinder")
+                        .frame(maxWidth: .infinity)
+                }
+                .mkGlassButtonStyle(prominent: true, tint: MKTheme.brand)
+                Text("在 Mac 打开归航 → 接收重启 → 显示配对码。也支持扫描旧设备的迁移码。")
+                    .font(.caption).foregroundStyle(.secondary)
+                if cameraUnavailable {
+                    Text("相机不可用，请检查相机权限或手动填写。").foregroundStyle(.orange)
+                } else if badTransfer && !importExpanded {
+                    Text("未识别到配对码或迁移码，请重新扫描。").foregroundStyle(.orange)
+                }
+            #endif
+            DisclosureGroup("粘贴已有设备资料", isExpanded: $importExpanded) {
                 VStack(alignment: .leading, spacing: 10) {
-                    #if os(iOS)
-                        if DataScannerViewController.isSupported {
-                            Button {
-                                requestCamera { ok in
-                                    badTransfer = !ok
-                                    scanTransfer = ok
-                                }
-                            } label: {
-                                Label("扫描设备迁移二维码", systemImage: "qrcode.viewfinder")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(MKTheme.brand)
-                        }
-                    #endif
-
                     TextField("粘贴设备资料 JSON", text: $transfer, axis: .vertical)
                         .lineLimit(1...4)
                         .font(.system(.callout, design: .monospaced))
@@ -137,6 +375,7 @@ import SwiftUI
                         Button("填入预览") {
                             if let d = DeviceTransfer.draft(from: transfer) {
                                 draft = d
+                                publicKey = ""
                                 transfer = ""
                                 badTransfer = false
                                 importExpanded = false
@@ -361,10 +600,7 @@ import SwiftUI
                         Spacer()
                         if publicKey.isEmpty {
                             Button("生成 / 显示") {
-                                do {
-                                    publicKey = try Pairing.publicKey(controller: draft)
-                                    pairingError = false
-                                } catch { pairingError = true }
+                                generateControllerKey()
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(MKTheme.brand)
@@ -462,7 +698,7 @@ import SwiftUI
                     .lineLimit(2...3)
 
                     if badReceiverQR {
-                        Text("未能识别有效公钥二维码，请扫描目标 Mac「接收重启」中的接收公钥二维码。")
+                        Text("无法匹配配对码，请核对地址、模式和主机指纹，或扫描 Mac 手动配对区的公钥码。")
                             .font(.caption)
                             .foregroundStyle(.red)
                     } else if !(draft.receiverKey ?? "").isEmpty && !draft.hasReceiver {
@@ -487,6 +723,19 @@ import SwiftUI
     }
 
     #if os(iOS)
+        private func startScanner() {
+            badTransfer = false
+            guard DataScannerViewController.isSupported else {
+                cameraUnavailable = true
+                importExpanded = true
+                return
+            }
+            requestCamera { ok in
+                cameraUnavailable = !ok
+                scanTransfer = ok
+            }
+        }
+
         private func requestCamera(_ completion: @escaping @MainActor (Bool) -> Void) {
             Task { @MainActor in
                 let allowed = await AVCaptureDevice.requestAccess(for: .video)

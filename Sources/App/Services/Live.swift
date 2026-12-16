@@ -139,6 +139,10 @@ extension ConnectionServices {
                     }
                     return status == 1 ? Data(output) : nil
                 }.value
+            },
+            permission: { await $0.pairingState() },
+            resolve: { name in
+                await Task.detached { resolveTailAddress(name) }.value
             }, restartApproval: credentials.restartKey,
             restart: { d, key, marker in
                 guard let peer = d.receiverKey, d.hasReceiver, marker.count == 32, key.count == 32 else {
@@ -154,4 +158,27 @@ extension ConnectionServices {
                 return RestartResult(rawValue: result) ?? .uncertain
             })
     }
+}
+
+// 使用系统解析器，遵循 Tailscale 的分流 DNS。只接受唯一私网 IPv4，不尝试其他主机。
+private func resolveTailAddress(_ name: String) -> String? {
+    guard PairingInvite.validDNS(name) else { return nil }
+    var hints = addrinfo()
+    hints.ai_family = AF_INET
+    hints.ai_socktype = SOCK_STREAM
+    var result: UnsafeMutablePointer<addrinfo>?
+    guard getaddrinfo(name + ".", nil, &hints, &result) == 0, let first = result else { return nil }
+    defer { freeaddrinfo(first) }
+    var addresses = Set<String>()
+    while let entry = result {
+        var buf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        let item = entry.pointee
+        guard getnameinfo(item.ai_addr, item.ai_addrlen, &buf, socklen_t(buf.count), nil, 0, NI_NUMERICHOST) == 0
+        else { return nil }
+        let ip = String(decoding: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        guard MKAddress(ip, 1) == 1 else { return nil }
+        addresses.insert(ip)
+        result = item.ai_next
+    }
+    return addresses.count == 1 ? addresses.first : nil
 }

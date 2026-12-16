@@ -5,6 +5,7 @@ import SwiftUI
 #if os(macOS)
     import AppKit
     import Darwin
+    import SystemConfiguration
 #else
     import UIKit
 #endif
@@ -549,14 +550,36 @@ func shortKeyPreview(_ key: String) -> String {
     struct LocalInterfaceAddress: Identifiable, Hashable {
         let iface: String
         let ip: String
+        let network: String?
+        var isLAN: Bool { iface.hasPrefix("en") }
+        var title: String { network ?? (isLAN ? "局域网" : "其他网络 · 请核对来源") }
         var id: String { "\(iface)-\(ip)" }
     }
 
     enum LocalNetworkInterfaces {
+        // 按系统服务与当前接口的对应关系标注网络，不凭 100.x 或 utun 编号猜测 VPN。
+        private static func serviceNames() -> [String: String] {
+            guard let store = SCDynamicStoreCreate(nil, "MiniKey" as CFString, nil, nil),
+                let keys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/[^/]+/IPv4" as CFString) as? [String]
+            else { return [:] }
+            var names = [String: String]()
+            for key in keys {
+                let setup = key.replacingOccurrences(of: "State:", with: "Setup:").dropLast(5)
+                guard let state = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any],
+                    let iface = state["InterfaceName"] as? String,
+                    let service = SCDynamicStoreCopyValue(store, String(setup) as CFString) as? [String: Any],
+                    let name = service["UserDefinedName"] as? String, !name.isEmpty
+                else { continue }
+                names[iface] = name
+            }
+            return names
+        }
+
         static func activePrivateIPv4() -> [LocalInterfaceAddress] {
             var list: UnsafeMutablePointer<ifaddrs>?
             guard getifaddrs(&list) == 0, let first = list else { return [] }
             defer { freeifaddrs(first) }
+            let names = serviceNames()
             var found = [LocalInterfaceAddress]()
             var seen = Set<String>()
             var ptr: UnsafeMutablePointer<ifaddrs>? = first
@@ -585,7 +608,7 @@ func shortKeyPreview(_ key: String) -> String {
                         let iface = String(cString: current.pointee.ifa_name)
                         if !seen.contains(ip), !ip.hasPrefix("169.254."), MKLocalInterface(ip) == 1 {
                             seen.insert(ip)
-                            found.append(LocalInterfaceAddress(iface: iface, ip: ip))
+                            found.append(LocalInterfaceAddress(iface: iface, ip: ip, network: names[iface]))
                         }
                     }
                 }

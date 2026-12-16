@@ -7,14 +7,33 @@ import SwiftUI
 // Independent Ed25519 identities for a single app capability. These keys are
 // never installed as login keys, exported, or shared with the FileVault path.
 @MainActor enum Pairing {
+    static func comparisonCode(_ key: String, token: String) -> String {
+        SHA256.hash(data: Data((token + key).utf8)).prefix(4).map { String(format: "%02X", $0) }.joined()
+    }
+
+    // 本地签名没有数据保护钥匙串访问组。仅接收身份和信任列表使用 Mac 登录钥匙串。
+    // 控制端私钥仍由生物识别访问控制保护，读取失败时不切换存储或重新生成。
+    private static let useLoginKeychain: Bool = {
+        #if os(macOS)
+            guard let task = SecTaskCreateFromSelf(nil) else { return false }
+            return ["com.apple.application-identifier", "keychain-access-groups", "com.apple.security.application-groups"]
+                .allSatisfy { SecTaskCopyValueForEntitlement(task, $0 as CFString, nil) == nil }
+        #else
+            return false
+        #endif
+    }()
+
     private static func query(_ name: String) -> [String: Any] {
-        [
+        var attributes: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: name,
             kSecAttrService as String: "MiniKey.Restart.v1",
-            kSecUseDataProtectionKeychain as String: true,
-            kSecAttrSynchronizable as String: false,
         ]
+        if !useLoginKeychain || name.hasPrefix("control.") {
+            attributes[kSecUseDataProtectionKeychain as String] = true
+            attributes[kSecAttrSynchronizable as String] = false
+        }
+        return attributes
     }
     private static func read(_ name: String, context: LAContext?) throws -> Data? {
         var q = query(name)
@@ -44,11 +63,14 @@ import SwiftUI
                         nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, .biometryCurrentSet, &error)
                 else { throw AccessFailure.unavailable }
                 q[kSecAttrAccessControl as String] = acl
-            } else {
+            } else if !useLoginKeychain {
                 q[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
             }
             q[kSecValueData as String] = key.rawRepresentation
-            guard SecItemAdd(q as CFDictionary, nil) == errSecSuccess else { throw AccessFailure.denied }
+            let status = SecItemAdd(q as CFDictionary, nil)
+            guard status == errSecSuccess else {
+                throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
+            }
         }
         return key.publicKey.rawRepresentation.base64EncodedString()
     }
@@ -96,7 +118,9 @@ import SwiftUI
                 if status == errSecItemNotFound {
                     var add = q
                     add[kSecValueData as String] = data
-                    add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+                    if !useLoginKeychain {
+                        add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+                    }
                     status = SecItemAdd(add as CFDictionary, nil)
                 }
                 guard status == errSecSuccess else { throw AccessFailure.denied }
@@ -106,8 +130,8 @@ import SwiftUI
             }
             guard try loadTrust() == config else { throw AccessFailure.denied }
         }
-        static func start(_ trust: ReceiverTrust) throws {
-            guard trust.valid, !trust.paused, let boot = DesktopApps.bootID(),
+        static func start(_ trust: ReceiverTrust, temporary: Bool = false) throws {
+            guard (temporary ? trust.peers.isEmpty : trust.valid), !trust.paused, let boot = DesktopApps.bootID(),
                 var key = try read("desktop", context: nil)
             else { throw AccessFailure.unavailable }
             defer { key.resetBytes(in: 0..<key.count) }
@@ -117,7 +141,11 @@ import SwiftUI
             let marker = Data(SHA256.hash(data: Data(("MiniKey-boot-v1/" + boot).utf8) + receiver))
                 .base64EncodedString()
             let ok = key.withUnsafeBytes { (ptr: UnsafeRawBufferPointer) in
-                MKReceiverStart(
+                if temporary {
+                    return MKStartPairing(trust.managed ? 1 : 0, marker, trust.ip,
+                        ptr.bindMemory(to: UInt8.self).baseAddress, 32)
+                }
+                return MKReceiverStart(
                     trust.managed ? 1 : 0, marker, trust.ip, trust.peerList,
                     ptr.bindMemory(to: UInt8.self).baseAddress, 32)
             }
@@ -129,6 +157,26 @@ import SwiftUI
 #if os(macOS)
     import AppKit
     import ServiceManagement
+
+    extension TailNode {
+        static func current() async -> TailNode? {
+            await Task.detached(priority: .utility) {
+                let tool = Process()
+                tool.executableURL = URL(fileURLWithPath: "/Applications/Tailscale.app/Contents/MacOS/Tailscale")
+                tool.arguments = ["status", "--json", "--peers=false"]
+                let pipe = Pipe()
+                tool.standardOutput = pipe
+                tool.standardError = FileHandle.nullDevice
+                do { try tool.run() } catch { return nil }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 4) {
+                    if tool.isRunning { tool.terminate() }
+                }
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                tool.waitUntilExit()
+                return tool.terminationStatus == 0 ? TailNode.decode(data) : nil
+            }.value
+        }
+    }
 
     @MainActor final class ReceiverOwner: NSObject, NSApplicationDelegate {
         func applicationDidFinishLaunching(_ notification: Notification) {
@@ -191,6 +239,20 @@ import SwiftUI
                 status = "写入钥匙串失败，当前监听已停止。修改未确认，请重试，以免下次启动恢复旧设置。"
             }
         }
+        func changeAddress(_ ip: String, route: Route, node: TailNode?) {
+            guard var trust = config, !failed, !awaitingSystemRestart, countdown == 0,
+                PairingInvite.validHost(ip, route: route, managed: trust.managed),
+                MKLocalInterface(ip) == 1, MKStopForUpdate() == 1 else {
+                warning = "当前无法更换地址，请检查本机网络和待处理的重启请求。"
+                return
+            }
+            trust.ip = ip
+            trust.preferredRoute = route
+            trust.tailNodeID = route == .tail && trust.managed && node?.ip == ip ? node?.id : nil
+            warning = ""
+            save(trust)
+        }
+
         func enroll(_ proposed: ReceiverTrust) {
             guard !failed, proposed.valid, MKLocalInterface(proposed.ip) == 1 else {
                 warning = "请检查本机私网地址、公钥及设备名称。"
@@ -206,6 +268,10 @@ import SwiftUI
             }
             guard event("get name") else {
                 warning = "请在系统设置的隐私与安全性中允许归航控制系统事件。"
+                return
+            }
+            guard countdown == 0, !awaitingSystemRestart, MKStopForUpdate() == 1 else {
+                warning = "已有重启请求，暂时无法添加设备。"
                 return
             }
             warning = ""
@@ -265,7 +331,20 @@ import SwiftUI
                                 return
                             } catch { status = "等待钥匙串或端口可用，将自动重试。" }
                         } else {
-                            status = "等待原私网地址恢复 · " + trust.ip
+                            if let id = trust.tailNodeID {
+                                status = "Tailscale 地址不可用，正在查找原节点"
+                                let node = await TailNode.current()
+                                guard generation == stamp, !Task.isCancelled else { return }
+                                if let node, let updated = trust.following(node), MKLocalInterface(updated.ip) == 1 {
+                                    save(updated)
+                                    return
+                                }
+                                status = node != nil && node?.id != id
+                                    ? "Tailscale 节点已改变，请核对后手动更新地址"
+                                    : "等待 Tailscale 恢复，将自动复查"
+                            } else {
+                                status = "原地址不可用 · " + trust.ip + "，可更新地址并保留配对"
+                            }
                         }
                         if !online {
                             do { try await Task.sleep(for: .seconds(5)) } catch { return }
@@ -291,7 +370,7 @@ import SwiftUI
                     }
                     tick += 1
                     if state == 0 || (tick % 10 == 0 && MKLocalInterface(trust.ip) != 1) {
-                        _ = MKReceiverState(1)
+                        guard MKStopForUpdate() == 1 else { continue }
                         online = false
                         continue
                     }
@@ -433,7 +512,13 @@ import SwiftUI
         @State private var proposal: ReceiverTrust?
         @State private var toRemove: TrustedController?
         @State private var clearAll = false
-        @State private var showReceiverQR = false
+        @State private var invite: PairingInvite?
+        @State private var route: Route = .home
+        @State private var node: TailNode?
+        @State private var editingAddress = false
+        @State private var confirmAddress = false
+        @State private var pendingKey = ""
+        @State private var checkingNode = false
         @State private var showAddForm = false
         @State private var detectedIPs: [LocalInterfaceAddress] = []
         @State private var autoLogin = SMAppService.mainApp.status == .enabled
@@ -445,12 +530,21 @@ import SwiftUI
                 service.config
                 ?? ReceiverTrust(
                     version: 1, ip: ip.trimmingCharacters(in: .whitespacesAndNewlines),
-                    receiver: local, managed: managed, paused: false, peers: [])
-            guard !service.failed, service.config != nil || !managed || prepared else { return nil }
+                    receiver: local, managed: managed, paused: false, peers: [],
+                    tailNodeID: selectedNode?.id, preferredRoute: route)
+            guard !service.failed, addressProblem == nil else { return nil }
             grant.peers.append(
                 TrustedController(
                     name: label.isEmpty ? "控制端 \(grant.peers.count + 1)" : label, key: key))
             return grant.valid ? grant : nil
+        }
+
+        private var peerProblem: String {
+            let key = peer.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !ReceiverTrust.validKey(key) { return "请完整复制 iPhone 上的控制端公钥。" }
+            if key == activeReceiverKey { return "这是 Mac 自己的公钥，请复制 iPhone 上的公钥。" }
+            if service.config?.peers.contains(where: { $0.key == key }) == true { return "这台设备已在可信列表中。" }
+            return "设备名称最多 48 个字符，请勿包含换行。"
         }
 
         private var activeReceiverKey: String? {
@@ -463,10 +557,8 @@ import SwiftUI
                     statusOverviewCard
 
                     if !service.failed {
-                        if service.config == nil {
-                            listenerSetupCard
-                        }
-                        trustedPeersCard
+                        if service.config == nil || editingAddress { listenerSetupCard }
+                        if !editingAddress { trustedPeersCard }
                     }
 
                     LoginTools()
@@ -478,13 +570,8 @@ import SwiftUI
             }
             .background(MKTheme.canvas)
             .onAppear {
-                detectedIPs = LocalNetworkInterfaces.activePrivateIPv4()
-                if service.config == nil {
-                    showAddForm = true
-                    if ip.isEmpty, let first = detectedIPs.first {
-                        ip = first.ip
-                    }
-                }
+                syncRoute()
+                showAddForm = service.config == nil
             }
             .onReceive(
                 NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
@@ -493,19 +580,43 @@ import SwiftUI
             }
             .onChange(of: service.config) { _, newConfig in
                 autoLogin = SMAppService.mainApp.status == .enabled
+                editingAddress = false
                 prepared = false
                 peer = ""
                 name = ""
-                showAddForm = (newConfig == nil)
+                closeInvite()
+                syncRoute()
+                showAddForm = newConfig == nil
             }
-            .sheet(isPresented: $showReceiverQR) {
-                if let key = activeReceiverKey {
-                    KeyQRCard(
-                        title: "这台 Mac 的接收公钥",
-                        subtitle: "在 iPhone 端「设备设置 → 远程重启」点「扫码」即可自动填入。",
-                        publicKey: key
-                    )
+            .onChange(of: ip) { _, _ in prepared = false; closeInvite() }
+            .onChange(of: managed) { _, _ in recommend() }
+            .onChange(of: route) { _, _ in recommend() }
+            .onChange(of: showAddForm) { _, open in if !open { closeInvite() } }
+            .onDisappear { closeInvite() }
+            .task(id: invite?.token) {
+                guard let token = invite?.token else { return }
+                let deadline = ContinuousClock.now.advanced(by: .seconds(120))
+                while invite?.token == token && !Task.isCancelled {
+                    if ContinuousClock.now >= deadline || MKLocalInterface(address) != 1 || service.countdown > 0 {
+                        closeInvite()
+                        problem = "配对码失效，请检查地址后重新生成。"
+                        return
+                    }
+                    let incoming = readPendingKey()
+                    if pendingKey != incoming { pendingKey = incoming }
+                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 }
+            }
+            .alert("更新监听地址并保留可信设备？", isPresented: $confirmAddress) {
+                Button("更新地址") {
+                    closeInvite()
+                    service.changeAddress(address, route: route, node: selectedNode)
+                    editingAddress = false
+                    syncRoute()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("即将改为 " + address + "。请确认这是可信网络，手机可重新扫码同步地址。")
             }
             .alert(
                 "长期信任这台控制端？",
@@ -574,7 +685,7 @@ import SwiftUI
                                     : (service.online
                                         ? "在线监听"
                                         : (service.config?.paused == true
-                                            ? "已暂停" : (service.failed ? "异常" : "未配对"))),
+                                            ? "已暂停" : (service.failed ? "异常" : (service.config == nil ? "未配对" : "等待网络")))),
                                 tone: tone,
                                 pulsing: service.countdown > 0
                             )
@@ -607,9 +718,14 @@ import SwiftUI
                         Text("\(grant.ip)（TCP 42462）")
                             .font(.system(.caption, design: .monospaced))
                         Spacer()
-                        Text("换地址或模式需先撤销全部配对")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        if grant.tailNodeID != nil { Text("跟随 Tailscale 节点").font(.caption2) }
+                        Button(editingAddress ? "取消修改" : "更新地址") {
+                            closeInvite()
+                            editingAddress.toggle()
+                            syncRoute()
+                            if editingAddress { recommend() }
+                        }
+                        .disabled(service.countdown > 0 || service.awaitingSystemRestart)
                     }
                     .font(.caption)
                     .padding(.horizontal, 12)
@@ -652,74 +768,198 @@ import SwiftUI
 
         // MARK: - Card 2: 本机监听配置（未配对时显示）
 
+        private var address: String {
+            if !editingAddress, let current = service.config { return current.ip }
+            return ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        private var singleMac: Bool { service.config?.managed ?? managed }
+
+        private var selectedNode: TailNode? {
+            route == .tail && singleMac && node?.ip == address ? node : nil
+        }
+
+        private func syncRoute() {
+            detectedIPs = LocalNetworkInterfaces.activePrivateIPv4()
+            let entry = detectedIPs.first { $0.ip == service.config?.ip }
+            route = service.config?.preferredRoute
+                ?? (entry?.network == "Tailscale" ? .tail : (entry?.network == "NetBird" ? .netbird : .home))
+            if service.config == nil { recommend() }
+            checkNode()
+        }
+
+        private func checkNode() {
+            guard !checkingNode else { return }
+            checkingNode = true
+            Task {
+                node = await TailNode.current()
+                checkingNode = false
+                if route == .tail && singleMac && ip.isEmpty && invite == nil { recommend() }
+            }
+        }
+
+        private func recommend() {
+            closeInvite()
+            prepared = false
+            if service.config != nil && !editingAddress { return }
+            if route == .tail && singleMac {
+                ip = node?.ip ?? detectedIPs.first { $0.network == "Tailscale" }?.ip ?? ""
+            } else if route == .netbird {
+                ip = detectedIPs.first { $0.network == "NetBird" }?.ip ?? ""
+            } else {
+                ip = detectedIPs.first { $0.isLAN }?.ip ?? ""
+            }
+        }
+
+        private var routePicker: some View {
+            Picker("手机连接方式", selection: $route) {
+                ForEach(Route.allCases) { item in Text(item.title).tag(item) }
+            }.pickerStyle(.segmented)
+        }
+
+        private var routeHelp: String {
+            switch route {
+            case .tail where singleMac:
+                return selectedNode?.dns != nil
+                    ? "Tailscale 直连 · 已识别本机节点，可通过 MagicDNS 找回新地址。"
+                    : "Tailscale 直连 · 未确认 MagicDNS，地址变化后请重新扫码。"
+            case .tail: return "通过另一台常在线设备的子网路由连接，使用 Mac 的局域网地址。若要直连本机 Tailscale，请先确认单机恢复条件。"
+            case .relay: return "这里用 Mac 的局域网地址。扫码后在手机填写节点小宝「自定义组网」映射 IP。"
+            case .home: return "选择 iPhone 能通过同一局域网或企业 VPN 访问的 Mac 地址。"
+            case .netbird: return "请确认两端均已加入同一个 NetBird 网络。"
+            }
+        }
+
         private var listenerSetupCard: some View {
             SurfaceCard(spacing: 12) {
+                Label(editingAddress ? "更新地址 · 保留原配对" : "1. 手机怎么连接这台 Mac？", systemImage: "network")
+                    .font(.headline)
+                routePicker
+                if service.config == nil {
+                    Toggle("单机模式 · 已部署外部认证重启", isOn: $managed)
+                        .font(.callout)
+                }
+                Text(routeHelp).font(.callout).foregroundStyle(.secondary)
                 HStack {
-                    Label("监听地址与模式", systemImage: "network")
-                        .font(.headline)
+                    let entry = detectedIPs.first { $0.ip == address }
+                    Text(entry?.title ?? "待选择")
                     Spacer()
-                    Button {
+                    Text(address).monospacedDigit()
+                    Button("刷新", systemImage: "arrow.clockwise") {
+                        node = nil
                         detectedIPs = LocalNetworkInterfaces.activePrivateIPv4()
-                    } label: {
-                        Label("刷新网卡", systemImage: "arrow.clockwise")
-                            .font(.caption)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                        recommend()
+                        checkNode()
+                    }.disabled(checkingNode)
                 }
-
-                if !detectedIPs.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("点选本机活跃私网地址：")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            MKGlassContainer(spacing: 8) {
-                                HStack(spacing: 8) {
-                                    ForEach(detectedIPs) { entry in
-                                        let selected = ip.trimmingCharacters(in: .whitespacesAndNewlines) == entry.ip
-                                        Button {
-                                            ip = entry.ip
-                                        } label: {
-                                            HStack(spacing: 6) {
-                                                Text(entry.iface)
-                                                    .font(.caption2.bold())
-                                                    .foregroundStyle(selected ? .white.opacity(0.85) : .secondary)
-                                                Text(entry.ip)
-                                                    .font(.system(.caption, design: .monospaced).weight(.medium))
-                                            }
-                                            .padding(.horizontal, 11)
-                                            .padding(.vertical, 6)
-                                            .foregroundStyle(selected ? .white : .primary)
-                                            .mkControlGlass(
-                                                in: Capsule(style: .continuous),
-                                                tint: selected ? MKTheme.brand : nil,
-                                                interactive: true,
-                                                fallbackFill: selected ? MKTheme.brand : MKTheme.subtleFill,
-                                                fallbackStroke: .clear
-                                            )
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                            }
-                            .padding(.vertical, 2)
-                        }
+                DisclosureGroup("其他网卡与手动地址") {
+                    ForEach(detectedIPs) { entry in
+                        Button {
+                            ip = entry.ip
+                        } label: {
+                            HStack {
+                                Image(systemName: address == entry.ip ? "checkmark.circle.fill" : "circle")
+                                Text(entry.title)
+                                Text(entry.iface).font(.caption).foregroundStyle(.secondary)
+                                Spacer()
+                                Text(entry.ip).monospacedDigit()
+                            }.padding(6).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
                     }
+                    TextField("本机私网 IPv4", text: $ip).textFieldStyle(.roundedBorder)
                 }
-
-                TextField("本机私网或组网 IPv4（如 192.168.1.20）", text: $ip)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(.body, design: .monospaced))
-
-                Toggle("单机模式 · 已部署外部认证重启", isOn: $managed)
-                    .font(.callout)
-                    .onChange(of: managed) { _, _ in prepared = false }
-
-                if managed {
-                    LocalSetup(ip: $ip, prepared: $prepared)
+                if managed && service.config == nil { LocalSetup(ip: $ip, prepared: $prepared) }
+                if editingAddress {
+                    if let issue = addressProblem { Text(issue).foregroundStyle(.orange) }
+                    Button("更新地址并保留配对") { confirmAddress = true }
+                        .disabled(addressProblem != nil || checkingNode)
                 }
             }
+        }
+
+        private func readPendingKey() -> String {
+            var bytes = [UInt8](repeating: 0, count: 44)
+            guard MKPendingController(&bytes, 44) == 1 else { return "" }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+
+        private func closeInvite() {
+            if invite?.token != nil { _ = MKSetInvitation("") }
+            pendingKey = ""
+            invite = nil
+            problem = ""
+        }
+
+        private var addressProblem: String? {
+            guard !address.isEmpty, !address.utf8.contains(0), MKLocalInterface(address) == 1 else {
+                return "请先选择当前 Mac 可用的地址。"
+            }
+            if service.config?.paused == true && !editingAddress { return "请先恢复接收再配对。" }
+            if (node?.ip == address || detectedIPs.contains(where: { $0.ip == address && $0.network == "Tailscale" }))
+                && (route != .tail || !singleMac) {
+                return "这是 Tailscale 直连地址，请先核实单机模式。子网路由请选局域网地址。"
+            }
+            if route == .tail && singleMac, let node, node.ip != address {
+                return "与当前 Tailscale 节点地址不一致，请更新地址。"
+            }
+            if !PairingInvite.validHost(address, route: route, managed: singleMac) {
+                return route == .tail
+                    ? "这个 Tailscale 地址只适用于已验证的单机模式。使用子网路由时，请改选 Mac 的局域网地址。"
+                    : "请选 Mac 的局域网地址。映射地址在 iPhone 上填写。"
+            }
+            if singleMac && service.config == nil && !prepared {
+                return "请先完成上方的单机模式检查。"
+            }
+            return nil
+        }
+
+        private func showInvite() {
+            do {
+                closeInvite()
+                let key = try Pairing.publicKey(controller: nil)
+                guard service.config == nil || key == service.config?.receiver else {
+                    problem = "接收身份与已保存的配对不一致，请先核对原有配对。"
+                    return
+                }
+                local = key
+                let name = Host.current().localizedName ?? "Mac"
+                let token = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).base64EncodedString() }
+                let value = PairingInvite(name: String(name.prefix(38)), host: address, user: NSUserName(),
+                    route: route, managed: singleMac, receiver: key, fingerprint: Self.hostFingerprint(),
+                    token: token, magicDNS: selectedNode?.dns)
+                guard PairingInvite.decode(try value.encode()) != nil else {
+                    problem = "无法生成配对码，请检查账户短名称和地址，或使用手动配对。"
+                    return
+                }
+                if value.fingerprint != nil {
+                    if service.config == nil {
+                        let temporary = ReceiverTrust(version: 1, ip: address, receiver: key,
+                            managed: singleMac, paused: false, peers: [])
+                        do { try Pairing.start(temporary, temporary: true) } catch {
+                            problem = "配对监听启动失败，请检查地址与 TCP 42462 端口。"
+                            return
+                        }
+                    }
+                    guard MKSetInvitation(token) == 1 else {
+                        problem = "接收端尚未就绪，请先恢复接收。"
+                        return
+                    }
+                }
+                invite = value
+                problem = ""
+            } catch {
+                problem = "无法读取或保存接收身份，请解锁登录钥匙串后重试。\(error.localizedDescription)"
+            }
+        }
+
+        /// 只读取主机公钥。指纹还需用户在两台设备上核对。
+        private static func hostFingerprint() -> String? {
+            guard let text = try? String(contentsOfFile: "/etc/ssh/ssh_host_ed25519_key.pub", encoding: .utf8)
+            else { return nil }
+            let parts = text.split(whereSeparator: \.isWhitespace)
+            guard parts.count >= 2, parts[0] == "ssh-ed25519", let bytes = Data(base64Encoded: String(parts[1]))
+            else { return nil }
+            return "SHA256:" + Data(SHA256.hash(data: bytes)).base64EncodedString().dropLast()
         }
 
         // MARK: - Card 3: 可信控制端列表与新增配对
@@ -729,14 +969,15 @@ import SwiftUI
 
             return SurfaceCard(spacing: 14) {
                 HStack {
-                    Label("可信控制端（\(peers.count) / 8）", systemImage: "iphone.and.laptop")
+                    Label(peers.isEmpty ? "2. 配对手机" : "可信控制端（\(peers.count) / 8）", systemImage: "iphone.and.laptop")
                         .font(.headline)
                     Spacer()
-                    if service.config != nil && peers.count < 8 {
+                    if service.config != nil {
                         Button {
+                            if !showAddForm { syncRoute() }
                             withAnimation(.snappy(duration: 0.25)) { showAddForm.toggle() }
                         } label: {
-                            Label(showAddForm ? "收起配对" : "添加控制端", systemImage: showAddForm ? "chevron.up" : "plus")
+                            Label(showAddForm ? "收起配对" : "扫码配对或更新", systemImage: showAddForm ? "chevron.up" : "plus")
                                 .font(.caption.weight(.semibold))
                         }
                         .mkGlassButtonStyle(prominent: true, tint: MKTheme.brand)
@@ -789,110 +1030,108 @@ import SwiftUI
 
         private var addControllerSection: some View {
             VStack(alignment: .leading, spacing: 12) {
-                Text(service.config == nil ? "首次配对控制端" : "配对新的控制端")
-                    .font(.subheadline.weight(.semibold))
-
-                // 步骤 1：展示这台 Mac 的接收公钥（支持复制与二维码给 iPhone 扫）
-                VStack(alignment: .leading, spacing: 8) {
+                if service.config != nil {
+                    routePicker
+                    Text(routeHelp).font(.caption).foregroundStyle(.secondary)
+                }
+                if let issue = addressProblem {
+                    Text(issue).font(.callout).foregroundStyle(.orange)
+                } else if !pendingKey.isEmpty, let token = invite?.token {
+                    Text("请核对 iPhone 上的配对码").font(.headline)
+                    Text(Pairing.comparisonCode(pendingKey, token: token))
+                        .font(.title.monospaced().bold()).textSelection(.enabled)
+                    Text("一致时才允许。这台手机可以请求正常重启，直到你撤销配对。")
+                    TextField("手机名称（选填）", text: $name)
                     HStack {
-                        Text("1. 将本机接收公钥填回控制端")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        if activeReceiverKey == nil {
-                            Button("生成并显示接收公钥") {
-                                do {
-                                    local = try Pairing.publicKey(controller: nil)
-                                    problem = ""
-                                } catch {
-                                    problem = "无法使用本机钥匙串，请检查签名和登录状态。"
-                                }
+                        Button("允许这台手机") {
+                            guard readPendingKey() == pendingKey else { closeInvite(); return }
+                            peer = pendingKey
+                            if let grant = candidate { service.enroll(grant) }
+                            else { problem = peerProblem }
+                            peer = ""
+                        }.disabled(service.countdown > 0 || (service.config?.peers.count ?? 0) >= 8)
+                        Button("拒绝", role: .destructive) { closeInvite() }
+                    }
+                } else if let invite, let payload = try? invite.encode() {
+                    HStack(alignment: .center, spacing: 14) {
+                        if invite.fingerprint != nil { QRCodeView(payload: payload, size: 210) }
+                        VStack(alignment: .leading, spacing: 8) {
+                            if invite.fingerprint != nil {
+                                Text("iPhone 打开归航 → 扫码配对 Mac").font(.headline)
+                                Text("2 分钟内有效，收到申请后在此核对配对码。")
+                                Button("刷新配对码") { showInvite() }
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            Text("\(invite.name) · \(invite.user)\n\(invite.host)").textSelection(.enabled)
+                            if let pin = invite.fingerprint {
+                                Text("核对 SSH 指纹").font(.caption).foregroundStyle(.secondary)
+                                Text(pin).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                            } else {
+                                Text("未读到 SSH 主机指纹。请开启「系统设置 → 通用 → 共享 → 远程登录」，再刷新配对码。")
+                                    .foregroundStyle(.orange)
+                                Button("刷新配对码") { showInvite() }
+                            }
+                            Text("接收公钥  \(shortKeyPreview(invite.receiver))").font(.caption)
                         }
                     }
-
-                    if let key = activeReceiverKey {
-                        Text(key)
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(MKTheme.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                        HStack(spacing: 10) {
-                            CopyButton(text: key, title: "复制公钥")
-                            Button {
-                                showReceiverQR = true
-                            } label: {
-                                Label("显示二维码（供 iPhone 扫码）", systemImage: "qrcode")
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(MKTheme.brand.opacity(0.12), in: Capsule(style: .continuous))
-                                    .foregroundStyle(MKTheme.brand)
-                            }
-                            .buttonStyle(.plain)
-
-                            ShareLink(item: key) {
-                                Label("分享", systemImage: "square.and.arrow.up")
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(MKTheme.subtleFill, in: Capsule(style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                        }
+                } else {
+                    Button(problem.isEmpty ? "显示配对码" : "重新生成配对码", systemImage: "qrcode") {
+                        showInvite()
                     }
-
-                    if !problem.isEmpty {
-                        Text(problem)
-                            .font(.caption)
-                            .foregroundStyle(.orange)
+                    .mkGlassButtonStyle(prominent: true, tint: MKTheme.brand)
+                    .disabled(checkingNode || service.countdown > 0 || service.awaitingSystemRestart)
+                    Text("仅向自己的手机展示。配对码含设备名称、账户短名、网络地址、公钥和主机指纹。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if !problem.isEmpty { Text(problem).font(.caption).foregroundStyle(.orange) }
+                if let key = activeReceiverKey, pendingKey.isEmpty {
+                    DisclosureGroup("手动配对或使用旧版手机") {
+                        Text(key).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                        CopyButton(text: key, title: "复制接收公钥")
+                        QRCodeView(payload: key, size: 140)
+                        if addressProblem == nil { manualEnrollment }
                     }
                 }
-
-                // 步骤 2：填入控制端公钥与备注名
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("2. 填入控制端公钥")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-
-                    TextField("设备名称，如我的 iPhone（选填）", text: $name)
-                        .textFieldStyle(.roundedBorder)
-
-                    HStack(spacing: 8) {
-                        TextField("粘贴控制端公钥", text: $peer)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(.callout, design: .monospaced))
-                        Button("粘贴") {
-                            if let raw = MKClipboard.paste() {
-                                peer = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.regular)
-                    }
-
-                    if !peer.isEmpty && candidate == nil {
-                        Text("请检查本机地址、重复公钥、单机准备项及是否已达 8 台上限。")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                }
-
-                PrimaryActionButton(
-                    title: "配对并长期允许",
-                    systemImage: "checkmark.shield",
-                    disabled: candidate == nil || service.countdown > 0
-                ) {
-                    proposal = candidate
-                }
-
                 Text("长期有效直至手动撤销，仅允许正常重启。关闭窗口仍保持接收，退出归航会停止。仅监听指定私网地址的 TCP 42462，切勿映射公网。")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+            }
+        }
+
+        @ViewBuilder private var manualEnrollment: some View {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("粘贴 iPhone 上复制的控制端公钥，核对后确认配对")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                TextField("设备名称，如我的 iPhone（选填）", text: $name)
+                    .textFieldStyle(.roundedBorder)
+
+                HStack(spacing: 8) {
+                    TextField("粘贴控制端公钥", text: $peer)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(.callout, design: .monospaced))
+                    Button("粘贴") {
+                        if let raw = MKClipboard.paste() {
+                            peer = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                }
+
+                if !peer.isEmpty && candidate == nil {
+                    Text(peerProblem)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            PrimaryActionButton(
+                title: "配对并长期允许",
+                systemImage: "checkmark.shield",
+                disabled: candidate == nil || service.countdown > 0
+            ) {
+                proposal = candidate
             }
         }
     }

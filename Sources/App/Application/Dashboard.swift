@@ -84,10 +84,13 @@ import SwiftUI
             HelpSheet()
                 .presentationDetents([.medium, .large])
         }
-        .sheet(item: $draft) { value in
+        .sheet(item: $draft, onDismiss: {
+            if phase == .active && flow.checkedAt == nil { refreshCurrentDevice() }
+        }) { value in
             Editor(
                 draft: value,
                 openImportByDefault: openImportInEditor,
+                devices: flow.library.devices,
                 onSave: update
             )
         }
@@ -129,10 +132,18 @@ import SwiftUI
         }
         .onAppear {
             syncDefaultTab(for: flow.library.current)
-            if phase == .active { flow.reconcile() }
+            if phase == .active { refreshCurrentDevice() }
         }
-        .onChange(of: flow.library.current?.id) { _, _ in
-            syncDefaultTab(for: flow.library.current)
+        .onChange(of: flow.library.current) { old, current in
+            guard let current, old?.samePlan(current) != true else { return }
+            syncDefaultTab(for: current)
+            if phase == .active { refreshCurrentDevice() }
+        }
+        .onChange(of: flow.statusExpired) { _, expired in
+            guard expired, phase == .active, actionTab == .restart, flow.pending == nil,
+                password.isEmpty, !focused, !showDrillSheet, !showHelp, !showUpdate,
+                !showCode, !review, !remove, !finish, flow.outcome == nil else { return }
+            refreshCurrentDevice()
         }
         .onChange(of: flow.evidence) { _, evidence in
             if evidence == .locked {
@@ -149,7 +160,7 @@ import SwiftUI
         .onChange(of: phase) { _, p in
             if p == .active {
                 flow.returned()
-                flow.reconcile()
+                refreshCurrentDevice()
             }
             if p == .background {
                 reset()
@@ -166,6 +177,12 @@ import SwiftUI
             reset()
             flow.leftApp()
         }
+    }
+
+    private func refreshCurrentDevice() {
+        guard !flow.busy, draft == nil else { return }
+        if flow.pending != nil { flow.reconcile() }
+        else { flow.refreshPresence(automatic: true) }
     }
 
     private var scrollContent: some View {
@@ -255,6 +272,15 @@ import SwiftUI
         let badge = heroStatus(d)
 
         return VStack(alignment: .leading, spacing: 14) {
+            if d.hasReceiver {
+                HStack {
+                    Text(!flow.online() ? "重启权限待核实" : (flow.permission == .allowed
+                        ? "本机已获授权" : (flow.permission == .denied ? "本机未获授权" : "重启权限待核实")))
+                    Spacer()
+                    if d.recoveryName != nil { Text("MagicDNS 自动换址") }
+                }.font(.caption)
+            }
+
             MKGlassContainer(spacing: 8) {
                 HStack(alignment: .center, spacing: 10) {
                     Menu {
@@ -362,8 +388,8 @@ import SwiftUI
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer()
-                if let t = d.verifiedAt {
-                    Text("核验 " + t.formatted(date: .omitted, time: .shortened))
+                if let t = flow.checkedAt {
+                    Text("检查 " + t.formatted(date: .omitted, time: .standard))
                         .font(.caption2)
                         .opacity(0.7)
                 }
@@ -459,16 +485,14 @@ import SwiftUI
         if flow.stage == .needsNetwork {
             return ("网络未通", .warning)
         }
-        if flow.pending != nil {
-            return ("恢复跟踪中", .warning)
-        }
+        if flow.statusExpired { return ("状态已过期", .neutral) }
         switch flow.evidence {
         case .system: return ("接收端在线", .online)
         case .locked: return ("等待解锁", .warning)
-        case .down: return ("暂未连通", .neutral)
+        case .down: return ("离线或不可达", .warning)
         case .unknown: return ("主机可达", .active)
         case .changed, .receiverChanged: return ("身份异常", .danger)
-        case nil: return ("未检查", .neutral)
+        case nil: return (flow.checkedAt == nil ? "未检查" : "未确认在线", .neutral)
         }
     }
 
@@ -693,6 +717,9 @@ import SwiftUI
     }
 
     private func latestNotice(_ d: Device) -> (title: String, detail: String?, tone: MKStatusTone)? {
+        if flow.statusExpired {
+            return ("状态已过期", "请重新检查，确认接收端在线后再操作。", .neutral)
+        }
         if let outcome = flow.outcome, d.identityBlocked != true {
             let tone: MKStatusTone = {
                 switch outcome {
@@ -778,6 +805,19 @@ import SwiftUI
                 .buttonStyle(.plain)
             }
 
+            if flow.online() && flow.permission != .allowed {
+                Text(flow.permission == .denied ? "Mac 未授权这台设备，请重新扫码申请。" : "重启权限待核实。请更新 Mac 端并重新扫码，或在设备设置中生成并保存本机公钥。")
+                    .font(.callout).foregroundStyle(.orange)
+            }
+            #if os(iOS)
+                if !flow.canRestart && !flow.coolingDown && flow.pending == nil {
+                    Button("重新扫码连接这台 Mac", systemImage: "qrcode.viewfinder") {
+                        openImportInEditor = true
+                        draft = d
+                    }
+                }
+            #endif
+
             PrimaryActionButton(
                 title: "重启并恢复连接 · \(Vault.label)",
                 systemImage: "arrow.clockwise",
@@ -808,7 +848,7 @@ import SwiftUI
                 Text("本次解锁已提交，请通过「仅检查状态」或远程桌面核实系统启动。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-            } else if flow.evidence == .system {
+            } else if flow.online() {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                     Text("macOS 已在运行，当前无需解锁磁盘。")
@@ -844,7 +884,7 @@ import SwiftUI
                 PrimaryActionButton(
                     title: quick ? "检查并解锁 · \(Vault.label)" : "检查并解锁",
                     systemImage: quick ? "faceid" : "lock.open",
-                    disabled: !quick && password.isEmpty
+                    disabled: flow.coolingDown || (!quick && password.isEmpty)
                 ) {
                     start(quick: quick)
                 }
@@ -887,9 +927,11 @@ import SwiftUI
                     QuickTileButton(
                         title: "仅检查状态",
                         systemImage: "magnifyingglass",
-                        disabled: flow.stage != .idle
+                        disabled: flow.stage != .idle || flow.coolingDown
                     ) {
-                        flow.inspect()
+                        if flow.pending == nil && !flow.online() && d.hasReceiver {
+                            flow.refreshPresence()
+                        } else { flow.inspect() }
                     }
 
                     QuickTileButton(
@@ -1010,20 +1052,27 @@ import SwiftUI
                 }
 
                 VStack(spacing: 10) {
-                    PrimaryActionButton(title: "手动添加设备", systemImage: "plus") {
-                        openImportInEditor = false
-                        draft = Device(name: "Mac mini")
-                    }
-                    Button {
-                        openImportInEditor = true
-                        draft = Device()
-                    } label: {
-                        Label("扫码或粘贴导入已有设备", systemImage: "qrcode.viewfinder")
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 4)
-                    }
-                    .mkGlassButtonStyle()
-                    .controlSize(.large)
+                    #if os(iOS)
+                        PrimaryActionButton(title: "扫码配对 Mac", systemImage: "qrcode.viewfinder") {
+                            openImportInEditor = true
+                            draft = Device()
+                        }
+                        Button("手动添加或粘贴设备资料") {
+                            openImportInEditor = false
+                            draft = Device()
+                        }
+                        .mkGlassButtonStyle()
+                    #else
+                        PrimaryActionButton(title: "手动添加设备", systemImage: "plus") {
+                            openImportInEditor = false
+                            draft = Device(name: "Mac mini")
+                        }
+                        Button("粘贴已有设备资料") {
+                            openImportInEditor = true
+                            draft = Device()
+                        }
+                        .mkGlassButtonStyle()
+                    #endif
                 }
             }
         }

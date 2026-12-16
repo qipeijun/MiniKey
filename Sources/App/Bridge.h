@@ -15,3 +15,7 @@ int MKRequestRestart(int managed, const char *marker, const char *host,const cha
 int MKBootStage(const char *host, const char *user, const char *pin);
 int MKLocalInterface(const char *host);
 int MKReceiverMarker(int managed, const char *host, const char *peer, unsigned char *out, int n);
+int MKStartPairing(int managed, const char *marker, const char *host, const unsigned char *seed, int n);
+int MKSetInvitation(const char *token);
+int MKPendingController(unsigned char *out, int n);
+int MKPairingStatus(int managed, const char *host, const char *peer, const char *controller, const char *token);

@@ -38,6 +38,9 @@ struct Device: Codable, Identifiable, Equatable, Sendable {
     var promptRelayOnFailure: Bool?
     var identityBlocked: Bool?
     var receiverKey: String?
+    // 仅缓存控制端公钥供只读核验，私钥仍保留在生物识别钥匙串。
+    var controllerKey: String?
+    var magicDNS: String?
     var mode: RecoveryMode?
     var registeredBoot: Data?
     var observedReturn: Date?

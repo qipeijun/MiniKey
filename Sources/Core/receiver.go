@@ -54,6 +54,8 @@ type receiver struct {
 	queued, closed, managed bool
 	expires                 time.Time
 	marker                  string
+	invitation              invitation
+	temporary               bool
 }
 
 func listenOnce(l net.Listener, signer ssh.Signer, peers []ssh.PublicKey, managed bool, marker string) *receiver {
@@ -69,17 +71,14 @@ func listenOnce(l net.Listener, signer ssh.Signer, peers []ssh.PublicKey, manage
 			return &ssh.Permissions{}, nil
 		},
 	}
-	if marker != "" {
-		cfg.BannerCallback = func(conn ssh.ConnMetadata) string {
-			if conn.User() == bootUser(managed) {
-				return "MiniKey-6 " + marker
-			}
-			return ""
-		}
-	}
 	cfg.AddHostKey(signer)
 	r := &receiver{managed: managed, listener: l, cfg: cfg, marker: marker}
-
+	cfg.BannerCallback = func(conn ssh.ConnMetadata) string {
+		if marker != "" && conn.User() == bootUser(managed) {
+			return "MiniKey-6 " + marker
+		}
+		return r.pairingReply(conn.User(), trusted)
+	}
 	go r.serve()
 	return r
 }
@@ -181,6 +180,9 @@ func controllerList(value string, server ssh.PublicKey) ([]ssh.PublicKey, error)
 	return peers, nil
 }
 func enableReceiver(host, controller string, seed []byte, managed bool, marker string) int {
+	return startReceiver(host, controller, seed, managed, marker, false)
+}
+func startReceiver(host, controller string, seed []byte, managed bool, marker string, temporary bool) int {
 	if !validMarker(marker) || !internalAddress(host, true) || len(seed) != ed25519.SeedSize {
 		return 0
 	}
@@ -188,9 +190,12 @@ func enableReceiver(host, controller string, seed []byte, managed bool, marker s
 	if err != nil {
 		return 0
 	}
-	peers, err := controllerList(controller, signer.PublicKey())
-	if err != nil {
-		return 0
+	var peers []ssh.PublicKey
+	if !temporary {
+		peers, err = controllerList(controller, signer.PublicKey())
+		if err != nil {
+			return 0
+		}
 	}
 	localReceiver.Lock()
 	defer localReceiver.Unlock()
@@ -202,6 +207,7 @@ func enableReceiver(host, controller string, seed []byte, managed bool, marker s
 		return 0
 	}
 	localReceiver.current = listenOnce(l, signer, peers, managed, marker)
+	localReceiver.current.temporary = temporary
 	return 1
 }
 

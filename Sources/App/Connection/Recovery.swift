@@ -185,11 +185,13 @@ struct TrustedController: Codable, Equatable, Identifiable {
 
 struct ReceiverTrust: Codable, Equatable {
     let version: Int
-    let ip: String
+    var ip: String
     let receiver: String
     let managed: Bool
     var paused: Bool
     var peers: [TrustedController]
+    var tailNodeID: String?
+    var preferredRoute: Route?
 
     static func validKey(_ value: String) -> Bool {
         guard let raw = Data(base64Encoded: value) else { return false }
@@ -212,5 +214,143 @@ struct ReceiverTrust: Codable, Equatable {
         var updated = self
         updated.peers.removeAll { $0.key == key }
         return updated.peers.isEmpty ? nil : updated
+    }
+}
+
+/// 现场配对码只提供待核对的资料，不携带私钥、密码、既有授权或演练记录。
+struct PairingInvite: Codable {
+    private static let prefix = "MiniKeyPair:1:"
+    let name: String
+    let host: String
+    let user: String
+    let route: Route
+    let managed: Bool
+    let receiver: String
+    let fingerprint: String?
+    var token: String?
+    var magicDNS: String?
+
+    var mode: RecoveryMode { managed ? .managed : .gateway }
+
+    static func validHost(_ host: String, route: Route, managed: Bool) -> Bool {
+        let mapped = route == .netbird || (route == .tail && managed)
+        return !host.utf8.contains(0) && MKAddress(host, mapped ? 1 : 0) == 1
+    }
+
+    func encode() throws -> String {
+        Self.prefix + String(decoding: try JSONEncoder().encode(self), as: UTF8.self)
+    }
+
+    static func decode(_ payload: String) -> Self? {
+        guard payload.utf8.count <= 2048, payload.hasPrefix(prefix),
+            let value = try? JSONDecoder().decode(Self.self, from: Data(payload.dropFirst(prefix.count).utf8)),
+            (1...38).contains(value.name.count), value.name.rangeOfCharacter(from: .controlCharacters) == nil,
+            validHost(value.host, route: value.route, managed: value.managed),
+            ReceiverTrust.validKey(value.receiver),
+            value.token.map(ReceiverTrust.validKey) ?? true,
+            value.magicDNS.map({ value.managed && value.route == .tail && Self.validDNS($0) }) ?? true,
+            !value.user.utf8.contains(0), value.fingerprint?.utf8.contains(0) != true,
+            MKValid(value.host, value.user, value.fingerprint ?? "SHA256:" + String(repeating: "A", count: 43)) == 1
+        else { return nil }
+        return value
+    }
+
+    static func validDNS(_ name: String) -> Bool {
+        let labels = name.split(separator: ".", omittingEmptySubsequences: false)
+        return labels.count == 4 && name.hasSuffix(".ts.net") && labels.allSatisfy { label in
+            (1...63).contains(label.utf8.count) && label.first != "-" && label.last != "-"
+                && label.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
+        }
+    }
+
+    // 只有同一账户、同一接收身份和 SSH 指纹才能沿用设备及其钥匙串引用。
+    func merging(_ devices: [Device]) -> Device? {
+        let matches = devices.filter { $0.receiverKey == receiver }
+        guard !matches.isEmpty else { return draft }
+        guard matches.count == 1, var d = matches.first, d.pin == fingerprint, d.user == user,
+            d.recovery == mode, d.identityBlocked != true else { return nil }
+        d.host = host
+        d.magicDNS = magicDNS
+        if RoutePlanner.select(d) != route {
+            d.route = route
+            d.automaticRoute = false
+        }
+        return d
+    }
+
+    var draft: Device {
+        Device(name: name, host: host, user: user, pin: fingerprint ?? "", route: route,
+            receiverKey: receiver, magicDNS: magicDNS, mode: mode)
+    }
+}
+
+/// 与 MKPairingStatus 的只读回执对应，不代表控制端已通过生物识别。
+enum PairingState: Int32, Sendable {
+    /// 0 未收到可验证的回执，包括旧版接收端。
+    case unknown = 0
+    /// 1 当前模式的可信列表包含本机公钥。
+    case allowed = 1
+    /// 2 本机公钥不在可信列表中。
+    case denied = 2
+    /// 3 已收到申请，等待 Mac 本机确认。
+    case waiting = 3
+    /// 4 接收端身份变化，禁止继续。
+    case changed = 4
+}
+
+extension Device {
+    var recoveryName: String? {
+        guard recovery == .managed, RoutePlanner.select(self) == .tail, hasReceiver,
+            let magicDNS, PairingInvite.validDNS(magicDNS) else { return nil }
+        return magicDNS
+    }
+
+    func pairingState(token: String = "") async -> PairingState {
+        guard valid, let receiverKey, hasReceiver, let controllerKey,
+            ReceiverTrust.validKey(controllerKey), token.isEmpty || ReceiverTrust.validKey(token)
+        else { return .unknown }
+        return await Task.detached {
+            PairingState(rawValue: MKPairingStatus(self.recovery == .managed ? 1 : 0,
+                self.endpoint, receiverKey, controllerKey, token)) ?? .unknown
+        }.value
+    }
+}
+
+/// 仅解码本机状态。节点 ID 可区分同一隧道换址和切换到其他账户。
+struct TailNode: Equatable, Sendable {
+    let id: String
+    let ip: String
+    let dns: String?
+
+    static func decode(_ data: Data) -> Self? {
+        struct Status: Decodable {
+            struct Peer: Decodable {
+                let ID: String
+                let TailscaleIPs: [String]
+                let DNSName: String?
+            }
+            struct Network: Decodable { let MagicDNSEnabled: Bool }
+            let BackendState: String
+            let `Self`: Peer
+            let CurrentTailnet: Network?
+        }
+        guard let status = try? JSONDecoder().decode(Status.self, from: data),
+            status.BackendState == "Running", !status.Self.ID.isEmpty else { return nil }
+        let ips = status.Self.TailscaleIPs.filter { !$0.utf8.contains(0) && MKAddress($0, 1) == 1 }
+        guard ips.count == 1 else { return nil }
+        var name = status.Self.DNSName?.lowercased() ?? ""
+        if name.last == "." { name.removeLast() }
+        let useName = status.CurrentTailnet?.MagicDNSEnabled == true && PairingInvite.validDNS(name)
+        return Self(id: status.Self.ID, ip: ips[0], dns: useName ? name : nil)
+    }
+}
+
+extension ReceiverTrust {
+    func following(_ node: TailNode) -> Self? {
+        guard managed, !paused, preferredRoute == .tail, tailNodeID == node.id,
+            node.ip != ip else { return nil }
+        var updated = self
+        updated.ip = node.ip
+        return updated.valid ? updated : nil
     }
 }

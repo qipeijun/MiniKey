@@ -1,7 +1,10 @@
 package main
 
 import "C"
-import "unsafe"
+import (
+	"net"
+	"unsafe"
+)
 
 //export MKValid
 func MKValid(host, user, pin *C.char) C.int {
@@ -104,4 +107,41 @@ func MKReceiverMarker(managed C.int, host, peer *C.char, out *C.uchar, n C.int) 
 	}
 	copy(unsafe.Slice((*byte)(unsafe.Pointer(out)), 32), value)
 	return 1
+}
+
+//export MKStartPairing
+func MKStartPairing(managed C.int, marker, host *C.char, seed *C.uchar, n C.int) C.int {
+	if seed == nil || n != 32 {
+		return 0
+	}
+	b := C.GoBytes(unsafe.Pointer(seed), n)
+	defer clear(b)
+	return C.int(startReceiver(C.GoString(host), "", b, managed == 1, C.GoString(marker), true))
+}
+
+//export MKSetInvitation
+func MKSetInvitation(token *C.char) C.int {
+	if setInvitation(C.GoString(token)) {
+		return 1
+	}
+	return 0
+}
+
+//export MKPendingController
+func MKPendingController(out *C.uchar, n C.int) C.int {
+	key := pendingController()
+	if out == nil || n != 44 || len(key) != 44 {
+		return 0
+	}
+	copy(unsafe.Slice((*byte)(unsafe.Pointer(out)), 44), key)
+	return 1
+}
+
+//export MKPairingStatus
+func MKPairingStatus(managed C.int, host, peer, controller, token *C.char) C.int {
+	ip := C.GoString(host)
+	if !internalAddress(ip, true) {
+		return 0
+	}
+	return C.int(pairingAt(net.JoinHostPort(ip, receiverPort), C.GoString(peer), C.GoString(controller), C.GoString(token), managed == 1))
 }

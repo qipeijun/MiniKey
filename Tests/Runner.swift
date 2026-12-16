@@ -4,6 +4,9 @@ import Foundation
     var checks: [Verification] = [.verified]
     var calls = [String]()
     var markers = [Data]()
+    var grants = [PairingState]()
+    var resolved: String?
+    var persistOK = true
     var screens = [Bool]()
     var boots = [BootEvidence]()
     var countEvidence = false
@@ -25,10 +28,20 @@ import Foundation
         pending?.resume()
         pending = nil
     }
+    /// 用一次真实的只读状态检查准备前置条件，保留原用例对后续重启调用次数的断言。
+    func confirmOnline(_ flow: ConnectionCoordinator) async {
+        checks.insert(.verified, at: 0)
+        markers.insert(Data(repeating: 5, count: 32), at: 0)
+        let previous = calls
+        flow.refreshPresence(automatic: true)
+        await Runner.until { !flow.busy }
+        precondition(calls == previous + ["verify"] && flow.canRestart)
+        calls = previous
+    }
     func flow(_ d: Device) -> ConnectionCoordinator {
         let services = ConnectionServices(
             verify: { target in
-                precondition(target.endpoint == d.endpoint)
+                precondition(target.endpoint == d.endpoint || target.endpoint == self.resolved)
                 await self.step("verify")
                 return self.checks.removeFirst()
             },
@@ -50,7 +63,7 @@ import Foundation
                 self.calls.append("save")
                 return self.saveOK
             },
-            persist: { _ in true },
+            persist: { _ in self.persistOK },
             openShortcut: { route in
                 self.calls.append(route.rawValue)
                 return true
@@ -66,6 +79,8 @@ import Foundation
             bootMarker: { _ in
                 self.markers.isEmpty ? Data(repeating: 5, count: 32) : self.markers.removeFirst()
             },
+            permission: { _ in self.grants.isEmpty ? .allowed : self.grants.removeFirst() },
+            resolve: { _ in self.resolved },
             restartApproval: { _ in
                 await self.step("approveRestart")
                 if self.abortApproval { throw AccessFailure.cancelled }
@@ -101,7 +116,10 @@ import Foundation
         MKCancelCheck(handle)
         precondition(MKCheck(handle, mac.host, pin) == Verification.cancelled.rawValue)
         precondition(mac.valid && MKAddress("8.8.8.8", 0) == 0)
+        try! pairingInvites()
         migration()
+        await presenceTests()
+        await relocationTests()
         await recoveryTests()
         await trustTests()
         print("PASS C bridge, profile validation, v1/v2 migration and corrupt input preservation")
@@ -281,6 +299,7 @@ extension Runner {
         sim.checks = [.verified, .unavailable, .verified, .verified]
         sim.boots = [.system, .locked, .locked]
         let flow = sim.flow(d)
+        await sim.confirmOnline(flow)
         flow.requestRestart(expected: d)
         flow.requestRestart(expected: d)
         await until { !flow.busy }
@@ -303,7 +322,7 @@ extension Runner {
         relaunched.confirmDesktop(uu: true)
         precondition(relaunched.pending?.uu != nil)
         relaunched.finishTask()
-        precondition(relaunched.canRestart && RecoveryJournal(url: file).get(d.id) == nil)
+        precondition(!relaunched.canRestart && RecoveryJournal(url: file).get(d.id) == nil)
         print(
             "PASS paired restart → offline → locked → explicit single unlock, durable recovery and separate desktop/UU"
         )
@@ -311,6 +330,7 @@ extension Runner {
             let sim = Sim()
             sim.boots = [b]
             let flow = sim.flow(d)
+            await sim.confirmOnline(flow)
             flow.requestRestart(expected: d)
             await until { !flow.busy }
             precondition(sim.calls == ["verify"] && flow.pending == nil)
@@ -343,6 +363,7 @@ extension Runner {
             if cause == "unknown" { sim.restartResult = .uncertain }
             if cause == "timeout" { sim.checks = [.verified] + Array(repeating: .unavailable, count: 24) }
             let flow = sim.flow(d)
+            await sim.confirmOnline(flow)
             flow.requestRestart(expected: d)
             if !sim.suspendAt.isEmpty {
                 await until { sim.pending != nil }
@@ -377,6 +398,7 @@ extension Runner {
         managedSim.checks = [.verified, .unavailable, .verified, .verified]
         managedSim.boots = [.system, .unknown]
         let single = managedSim.flow(managed)
+        await managedSim.confirmOnline(single)
         single.requestRestart(expected: managed)
         await until { !single.busy }
         precondition(single.pending?.acknowledged == true && single.library.current?.rehearsed == true)
@@ -403,6 +425,7 @@ extension Runner {
         reconnect.checks = [.unavailable, .verified]
         reconnect.boots = [.system]
         let retry = reconnect.flow(mapped)
+        await reconnect.confirmOnline(retry)
         retry.requestRestart(expected: mapped)
         await until { reconnect.calls.contains("relay") }
         retry.leftApp()
@@ -437,6 +460,7 @@ extension Runner {
         writeFails.journal = RecoveryJournal(url: file.appendingPathComponent("blocked.json"))
         writeFails.boots = [.system]
         let noWrite = writeFails.flow(d)
+        await writeFails.confirmOnline(noWrite)
         noWrite.requestRestart(expected: d)
         await until { !noWrite.busy }
         precondition(!writeFails.calls.contains("restart"))
@@ -482,7 +506,7 @@ extension Runner {
         await until { !f.busy }
         precondition(f.trialReturn != nil && f.mayOpen(f.library.current!))
         precondition(!f.mayOpen(f.library.current!, now: Date().addingTimeInterval(91)))
-        precondition(!f.mayRegister(f.library.current!) && f.canRestart)
+        precondition(!f.mayRegister(f.library.current!) && !f.canRestart)
         f.inspect()
         await until { !f.busy }
         var verified = f.library.current!
@@ -492,7 +516,7 @@ extension Runner {
         verified.observedReturn = f.trialReturn
         verified.drillAt = Date()
         verified.drillRoute = .netbird
-        precondition(f.replace(LibraryState(devices: [verified])) && f.canRestart)
+        precondition(f.replace(LibraryState(devices: [verified])) && !f.canRestart)
         precondition(
             !sim.calls.contains("send") && !sim.calls.contains("restart") && !sim.calls.contains("auth"))
         print(
@@ -539,6 +563,7 @@ extension Runner {
         stale.boots = [.system]
         stale.markers = [Data()]
         let different = stale.flow(verified)
+        await stale.confirmOnline(different)
         different.requestRestart(expected: verified)
         await until { !different.busy }
         precondition(!stale.calls.contains("approveRestart") && !stale.calls.contains("restart"))
@@ -556,6 +581,7 @@ extension Runner {
         denied.boots = [.system]
         denied.screens = [false]
         let blocked = denied.flow(verified)
+        await denied.confirmOnline(blocked)
         blocked.requestRestart(expected: verified)
         await until { !blocked.busy }
         precondition(!denied.calls.contains("approveRestart") && !denied.calls.contains("restart"))
@@ -603,7 +629,8 @@ extension Runner {
         for i in 1...2 {
             s.checks = [.verified, .unavailable, .verified, .verified]
             s.boots = [.system, .unknown]
-            s.markers = [Data(repeating: UInt8(i), count: 32)]
+            s.markers = Array(repeating: Data(repeating: UInt8(i), count: 32), count: 2)
+            if !flow.canRestart { await s.confirmOnline(flow) }
             precondition(flow.canRestart && !flow.library.current!.rehearsed)
             let target = flow.library.current!
             flow.requestRestart(expected: target)
@@ -623,5 +650,172 @@ extension Runner {
         print(
             "PASS two successive boots with one pairing, fresh biometric callback per request, duplicate taps and cold resume"
         )
+    }
+}
+
+extension Runner {
+    static func pairingInvites() throws {
+        let key = Data(repeating: 13, count: 32).base64EncodedString()
+        let defaultPin = pin
+        func code(_ host: String, _ route: Route, managed: Bool = false, fingerprint: String? = defaultPin,
+            receiver: String = key) throws -> String {
+            try PairingInvite(name: "Mac", host: host, user: "mini", route: route, managed: managed,
+                receiver: receiver, fingerprint: fingerprint).encode()
+        }
+        let lan = "192.168.1.4"
+        let overlay = "100.70.1.2"
+        let payload = try code(lan, .home)
+        let device = PairingInvite.decode(payload)!.draft
+        precondition(device.valid && device.hasReceiver && device.recovery == .gateway)
+        precondition(!device.saved && !device.rehearsed && device.drillAt == nil)
+        precondition(DeviceTransfer.draft(from: payload) == nil)
+        precondition(PairingInvite.decode(try! DeviceTransfer(device).encode()) == nil)
+        var relay = PairingInvite.decode(try code(lan, .relay))!.draft
+        precondition(!relay.valid && relay.relay.isEmpty)
+        relay.relay = overlay
+        precondition(relay.valid && relay.endpoint == overlay)
+        let tail = PairingInvite.decode(try code(overlay, .tail, managed: true))!.draft
+        precondition(tail.valid && tail.recovery == .managed && !tail.rehearsed)
+        let missing = PairingInvite.decode(try code(lan, .home, fingerprint: nil))!.draft
+        precondition(!missing.valid && missing.pin.isEmpty)
+        for invalid in try [code(overlay, .tail), code("8.8.8.8", .home), code(lan, .home, receiver: "bad"),
+            code(lan, .home, fingerprint: "bad"), code(lan, .home, fingerprint: pin + "\0"),
+            payload.replacingOccurrences(of: "MiniKeyPair:1:", with: "MiniKeyPair:2:"), String(repeating: "A", count: 2050)] {
+            precondition(PairingInvite.decode(invalid) == nil)
+        }
+        print("PASS 配对码预填、线路限制、节点小宝映射、缺失指纹和非法输入")
+    }
+}
+
+extension Runner {
+    static func presenceTests() async {
+        var d = mac
+        d.mode = .gateway
+        d.receiverKey = Data(repeating: 1, count: 32).base64EncodedString()
+        let offline = Sim()
+        offline.checks = [.unavailable]
+        let lost = offline.flow(d)
+        lost.requestRestart(expected: d)
+        precondition(!lost.canRestart && offline.calls.isEmpty)
+        lost.refreshPresence()
+        lost.refreshPresence()
+        await until { !lost.busy }
+        lost.requestRestart(expected: d)
+        lost.refreshPresence()
+        precondition(!lost.canRestart && lost.evidence == .down && offline.calls == ["verify"])
+
+        let unconfirmed = Sim()
+        unconfirmed.markers = [Data()]
+        let host = unconfirmed.flow(d)
+        host.refreshPresence()
+        await until { !host.busy }
+        precondition(host.evidence == .unknown && !host.canRestart)
+
+        let sim = Sim()
+        let active = sim.flow(d)
+        await sim.confirmOnline(active)
+        precondition(!active.online(at: active.checkedAt!.addingTimeInterval(30)))
+        active.refreshPresence(automatic: true)
+        precondition(sim.calls.isEmpty)
+        var other = d
+        other.id = UUID()
+        precondition(active.replace(LibraryState(devices: [other])))
+        precondition(!active.canRestart && active.checkedAt == nil)
+        active.requestRestart(expected: d)
+        precondition(sim.calls.isEmpty)
+
+        for marker in [Data(), Data(repeating: 6, count: 32)] {
+            let changed = Sim()
+            let controller = changed.flow(d)
+            await changed.confirmOnline(controller)
+            changed.boots = [.system]
+            changed.markers = [Data(repeating: 5, count: 32), marker]
+            controller.requestRestart(expected: d)
+            await until { !controller.busy }
+            precondition(changed.calls == ["verify", "approveRestart"])
+            precondition(controller.pending == nil && !controller.canRestart)
+        }
+        let sending = Sim()
+        sending.boots = [.system]
+        sending.suspendAt = "restart"
+        sending.restartResult = .denied
+        let waiting = sending.flow(d)
+        await sending.confirmOnline(waiting)
+        waiting.requestRestart(expected: d)
+        await until { sending.pending != nil }
+        precondition(waiting.stage == .restarting && waiting.committed && waiting.pending?.acknowledged == false)
+        waiting.requestRestart(expected: waiting.library.current!)
+        waiting.refreshPresence()
+        precondition(sending.calls.filter { $0 == "restart" }.count == 1)
+        sending.resume()
+        await until { !waiting.busy }
+        precondition(waiting.pending == nil && !waiting.canRestart && waiting.coolingDown)
+        print("PASS 未检查、离线、重复刷新、过期、切换设备和认证后断开或启动变化均不下发")
+        print("PASS 等待回执时保持发送状态、拦截重复点击，明确拒绝后要求重新检查")
+    }
+}
+
+extension Runner {
+    static func relocationTests() async {
+        let key = Data(repeating: 1, count: 32).base64EncodedString()
+        let controller = Data(repeating: 2, count: 32).base64EncodedString()
+        let json = #"{"BackendState":"Running","Self":{"ID":"node","TailscaleIPs":["100.90.0.2","fd00::1"],"DNSName":"Mini.example.ts.net."},"CurrentTailnet":{"MagicDNSEnabled":true}}"#
+        let node = TailNode.decode(Data(json.utf8))!
+        precondition(node.dns == "mini.example.ts.net" && node.ip == "100.90.0.2")
+        precondition(TailNode.decode(Data(json.replacingOccurrences(of: "true", with: "false").utf8))?.dns == nil)
+        for name in ["x.y.ts.net.attacker", "bad..ts.net", "-x.y.ts.net", "host.local", "x/y.a.ts.net"] {
+            precondition(!PairingInvite.validDNS(name))
+        }
+        var trust = ReceiverTrust(version: 1, ip: "100.90.0.1", receiver: key, managed: true,
+            paused: false, peers: [TrustedController(name: "phone", key: controller)],
+            tailNodeID: "node", preferredRoute: .tail)
+        let changed = trust.following(node)!
+        precondition(changed.ip == node.ip && changed.peers == trust.peers)
+        precondition(trust.following(TailNode(id: "other", ip: node.ip, dns: node.dns)) == nil)
+        trust.paused = true
+        precondition(trust.following(node) == nil)
+        let invite = PairingInvite(name: "mini", host: node.ip, user: mac.user, route: .tail, managed: true,
+            receiver: key, fingerprint: mac.pin, token: controller, magicDNS: node.dns)
+        var d = invite.draft
+        d.host = trust.ip
+        d.saved = true
+        d.controllerKey = controller
+        let merged = invite.merging([d])!
+        precondition(merged.id == d.id && merged.saved && merged.host == node.ip && merged.controllerKey == controller)
+        var other = d
+        other.pin = "SHA256:" + String(repeating: "B", count: 43)
+        precondition(invite.merging([other]) == nil && invite.merging([d, d]) == nil)
+        for scenario in ["ok", "ssh", "marker", "revoked", "storage", "oldMismatch", "public", "wrongReceiver"] {
+            let sim = Sim()
+            sim.checks = [scenario == "oldMismatch" ? .mismatch : .unavailable,
+                scenario == "ssh" ? .mismatch : .verified]
+            sim.resolved = scenario == "public" ? "8.8.8.8" : node.ip
+            if scenario == "marker" { sim.markers = [Data()] }
+            if scenario == "revoked" { sim.grants = [.denied] }
+            if scenario == "wrongReceiver" { sim.grants = [.changed] }
+            sim.persistOK = scenario != "storage"
+            let flow = sim.flow(d)
+            flow.refreshPresence(automatic: true)
+            await until { !flow.busy }
+            precondition(flow.library.current?.host == (scenario == "ok" ? node.ip : d.host))
+            precondition(flow.library.current?.id == d.id && flow.library.current?.saved == true)
+            precondition(flow.canRestart == (scenario == "ok"))
+            precondition(sim.calls == (["oldMismatch", "public"].contains(scenario) ? ["verify"] : ["verify", "verify"]))
+        }
+        for grants: [PairingState] in [[.unknown], [.denied], [.allowed, .denied], [.allowed, .allowed, .denied]] {
+            let sim = Sim()
+            sim.checks = [.verified, .verified]
+            sim.grants = grants
+            sim.boots = [.system]
+            let flow = sim.flow(d)
+            flow.refreshPresence(automatic: true)
+            await until { !flow.busy }
+            precondition(flow.online() && flow.canRestart == (grants.first == .allowed))
+            flow.requestRestart(expected: d)
+            await until { !flow.busy }
+            precondition(flow.pending == nil && !sim.calls.contains("restart") && !flow.canRestart)
+        }
+        print("PASS 同一节点换址、重复扫码复用身份、暂停及换节点保护、指纹和授权失败保留原址")
+        print("PASS 在线与授权分离，重启前和生物认证期间撤权均不下发")
     }
 }

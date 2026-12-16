@@ -29,6 +29,8 @@ enum AccessFailure: Error {
     var screen: (String) async -> Bool
     var evidence: (Device) async -> BootEvidence = { _ in .unknown }
     var bootMarker: (Device) async -> Data? = { _ in nil }
+    var permission: (Device) async -> PairingState = { _ in .unknown }
+    var resolve: (String) async -> String? = { _ in nil }
     var restartApproval: (Device) async throws -> Data = { _ in throw AccessFailure.unavailable }
     var restart: (Device, Data, Data) async -> RestartResult = { _, _, _ in .denied }
     var rest: () async -> Void = { try? await Task.sleep(for: .seconds(4)) }
@@ -37,7 +39,24 @@ enum AccessFailure: Error {
 // No credential is stored in the coordinator or retained across network preparation.
 @MainActor @Observable final class ConnectionCoordinator {
     enum Stage: Equatable {
-        case idle, checking, needsNetwork, waiting, authorizing, sending, saving, restarting, recovering
+        /// 当前无操作，可发起新的状态检查。
+        case idle
+        /// 正在核验主机身份、接收端或启动状态。
+        case checking
+        /// 所选线路暂时不可达，需要用户准备网络。
+        case needsNetwork
+        /// 等待用户连接网络后返回。
+        case waiting
+        /// 正在进行本机身份确认，尚未发送。
+        case authorizing
+        /// 已开始提交解锁请求，不允许重发。
+        case sending
+        /// 正在保存本机快捷解锁记录。
+        case saving
+        /// 重启请求正在发送，等待接收端回执。
+        case restarting
+        /// 跟踪目标断开、上线和桌面恢复。
+        case recovering
     }
     private(set) var stage: Stage = .idle
     private(set) var library: LibraryState
@@ -55,7 +74,37 @@ enum AccessFailure: Error {
     private var automaticDeadline: ContinuousClock.Instant?
     private var snapshot: Device?
     private(set) var evidence: BootEvidence?
-    private(set) var checkedAt: Date?
+    @ObservationIgnored private var expiry: Task<Void, Never>?
+    private(set) var statusExpired = false
+    private(set) var permission: PairingState = .unknown
+    private(set) var checkedAt: Date? {
+        didSet {
+            expiry?.cancel()
+            statusExpired = false
+            guard checkedAt != nil else { permission = .unknown; return }
+            expiry = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                self?.statusExpired = true
+            }
+        }
+    }
+    // 状态只对当前设备、线路和当前一次检查有效。即使界面定时刷新延迟，提交时也重新判断。
+    func online(at now: Date = Date()) -> Bool {
+        guard evidence == .system, let checkedAt, !statusExpired else { return false }
+        return (0..<30).contains(now.timeIntervalSince(checkedAt))
+    }
+
+    private(set) var coolingDown = false
+    @ObservationIgnored private var cooldown: Task<Void, Never>?
+    private func throttle() {
+        cooldown?.cancel()
+        coolingDown = true
+        cooldown = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            self?.coolingDown = false
+        }
+    }
+
     private(set) var pending: RecoveryRecord?
     private(set) var trialReturn: Date?
     private var originalBoot: Data?
@@ -89,7 +138,7 @@ enum AccessFailure: Error {
         guard let d = library.current else { return false }
         return stage == .idle && d.valid && d.hasReceiver && d.recovery != .untested && pending == nil
             && journal.readable
-            && evidence != .receiverChanged
+            && online() && permission == .allowed && !coolingDown
             && d.identityBlocked != true
     }
     var canUnlock: Bool {
@@ -128,6 +177,8 @@ enum AccessFailure: Error {
             return false
         }
         library = next
+        cooldown?.cancel()
+        coolingDown = false
         originalBoot = nil
         confirmedBoot = nil
         trialReturn = nil
@@ -199,7 +250,7 @@ enum AccessFailure: Error {
         input: @escaping () -> String = { "" }
     ) {
         guard
-            review || (canUnlock && outcome != .uncertain && outcome != .unlocked && outcome != .normal),
+            review || (!coolingDown && canUnlock && outcome != .uncertain && outcome != .unlocked && outcome != .normal),
             stage == .idle,
             let d = library.current, d.valid,
             (d.identityBlocked == true) == review,
@@ -211,6 +262,8 @@ enum AccessFailure: Error {
         snapshot = d
         paused = false
         outcome = nil
+        evidence = nil
+        checkedAt = nil
         note = ""
         monitor.stop(clear: true)
         stage = .checking
@@ -219,6 +272,8 @@ enum AccessFailure: Error {
             let result = await services.verify(d)
             guard current(token) else { return }
             if result == .unavailable && !review {
+                evidence = .down
+                checkedAt = Date()
                 resetInput = UUID()
                 stage = .needsNetwork
                 note = "暂时连不到 Mac。请检查中转、路由和目标网络。"
@@ -374,9 +429,12 @@ enum AccessFailure: Error {
             next.restartRoute = previous?.route
             guard updateTask(next) else { return }
             stage = .sending
+            note = "正在提交解锁请求，等待结果。"
             let result = await services.submit(d, once)
             guard current(token), var updated = snapshot else { return }
             outcome = result
+            note = ""
+            throttle()
             if [.normal, .unlocked, .uncertain].contains(result) {
                 var ticket = pending
                 ticket?.receipt = result.rawValue
@@ -415,6 +473,7 @@ enum AccessFailure: Error {
             }
         } catch {
             guard current(token) else { return }
+            throttle()
             note = ((error as? AccessFailure) ?? .denied).message
         }
     }
@@ -479,33 +538,122 @@ enum AccessFailure: Error {
         let token = UUID()
         request = token
         snapshot = d
+        evidence = nil
+        checkedAt = nil
         stage = .checking
+        note = "正在核实上次重启结果。"
         worker = Task {
-            let result = await services.verify(d)
-            guard current(token) else { return }
-            guard result == .verified else {
-                stage = .idle
-                if result == .mismatch { _ = accept(result, d) }
+            guard let marker = await checkPresence(d, token), current(token) else { return }
+            guard marker != old else {
+                note = "接收端在线，但启动标识未变化，暂不能确认已重启。"
                 return
             }
-            let marker = await services.bootMarker(d)
-            guard current(token) else { return }
-            stage = .idle
-            if let marker, marker.count == 32, marker != old, updateTask(nil) {
+            if updateTask(nil) {
                 resetDesktop()
                 trialReturn = nil
                 outcome = nil
-                evidence = .system
-                checkedAt = Date()
                 note = "已核实目标进入新一次启动，接收端已恢复。请单独确认 UU。"
             }
         }
     }
 
-    func inspect(wait: Bool = false) {
-        guard stage == .idle, let d = library.current, d.valid, d.identityBlocked != true else {
-            return
+    // 状态刷新和未决重启复核使用相同的换址规则，只有新的启动标识才能结束未决任务。
+    private func checkPresence(_ d: Device, _ token: UUID) async -> Data? {
+        var target = d
+        var check = await services.verify(d)
+        guard current(token) else { return nil }
+        // 仅在旧址不可达时查找。旧址明确报错或不匹配时不可绕过原有拦截。
+        if check == .unavailable, let name = d.recoveryName {
+            note = "正在通过 Tailscale 查找这台 Mac"
+            if let ip = await services.resolve(name), current(token), ip != d.host {
+                target.host = ip
+                if target.valid { check = await services.verify(target) }
+            }
         }
+        guard current(token) else { return nil }
+        guard check == .verified else {
+            if target.host != d.host && check == .mismatch {
+                stage = .idle
+                evidence = .down
+                note = "新地址的 SSH 指纹不符，已保留原地址。请在 Mac 上核对。"
+            } else {
+                _ = accept(check, d)
+                if check == .unavailable {
+                    evidence = .down
+                    note = "未连通，请检查电源和线路。地址已变时，可在 Mac 上更新地址后重新扫码。"
+                }
+            }
+            checkedAt = Date()
+            throttle()
+            return nil
+        }
+        let marker = target.hasReceiver ? await services.bootMarker(target) : nil
+        guard current(token) else { return nil }
+        let grant = target.hasReceiver ? await services.permission(target) : .unknown
+        guard current(token) else { return nil }
+        stage = .idle
+        checkedAt = Date()
+        let online = marker?.count == 32
+        if target.host != d.host {
+            guard online, grant == .allowed else {
+                evidence = .down
+                note = "新地址未通过接收身份和授权核验，已保留原地址。请在 Mac 上检查配对。"
+                throttle()
+                return nil
+            }
+            var next = library
+            next.put(target)
+            guard services.persist(next) else {
+                note = "无法保存新地址，已保留原地址。"
+                return nil
+            }
+            library = next
+            snapshot = target
+            note = "已核实同一台 Mac，Tailscale 地址已更新为 " + target.host
+            resetDesktop()
+            resetInput = UUID()
+        } else {
+            note = online ? "" : (d.hasReceiver
+                ? "主机可达，接收端未确认。请检查归航是否开启、已配对且未暂停。"
+                : "主机可达，尚未配置重启接收端。")
+        }
+        permission = grant
+        if grant == .changed {
+            _ = noteEvidence(.receiverChanged)
+            return nil
+        }
+        evidence = online ? .system : .unknown
+        return online ? marker : nil
+    }
+
+    /// 进入设备页时只读核验主机和接收端，不调用网络快捷指令、凭据或重启接口。
+    func refreshPresence(automatic: Bool = false) {
+        guard stage == .idle, pending == nil, !coolingDown, journal.readable,
+            let d = library.current, d.valid, d.identityBlocked != true, evidence != .receiverChanged,
+            !automatic || checkedAt == nil || statusExpired
+        else { return }
+        let token = UUID()
+        request = token
+        snapshot = d
+        outcome = nil
+        stage = .checking
+        note = "正在确认 Mac 是否在线"
+        evidence = nil
+        checkedAt = nil
+        resetDesktop()
+        monitor.stop(clear: true)
+        worker = Task {
+            guard current(token) else { return }
+            let result = await checkPresence(d, token)
+            guard current(token) else { return }
+            if !automatic || result == nil { throttle() }
+        }
+    }
+
+    func inspect(wait: Bool = false) {
+        guard stage == .idle, let d = library.current, d.valid, d.identityBlocked != true,
+            wait || !coolingDown else { return }
+        if !wait { throttle() }
         let token = UUID()
         resetDesktop()
         request = token
@@ -513,6 +661,7 @@ enum AccessFailure: Error {
         paused = false
         resetInput = UUID()
         monitor.stop(clear: true)
+        if pending == nil { outcome = nil }
         note = ""
         evidence = nil
         checkedAt = nil
@@ -558,6 +707,11 @@ enum AccessFailure: Error {
             guard accept(verified, d) else { return }
             let boot = await services.evidence(d)
             guard current(token), noteEvidence(boot) else { return }
+            if boot == .system && d.hasReceiver && pending == nil {
+                let grant = await services.permission(d)
+                guard current(token) else { return }
+                permission = grant
+            }
             if afterRestart && !sawDown && boot != .locked {
                 // A live pre-restart session is not proof that restart happened.
                 // Avoid repeated account-level probes until a transition is observed.
@@ -789,6 +943,8 @@ enum AccessFailure: Error {
             guard current(token) else { return }
             if check == .unavailable {
                 stage = .needsNetwork
+                evidence = .down
+                checkedAt = Date()
                 note = "尚未发起重启。请先恢复网络，复查后再确认。"
                 if d.automaticPreparation { prepare(automatic: true) }
                 return
@@ -805,7 +961,16 @@ enum AccessFailure: Error {
             guard current(token) else { return }
             guard let marker = value, marker.count == 32 else {
                 stage = .idle
-                note = "未获得本次启动标识。请确认两端均已升级到 0.6、模式相同且接收未暂停。"
+                evidence = .unknown
+                note = "未获得本次启动标识。请确认两端模式相同且接收未暂停。"
+                return
+            }
+            let grant = await services.permission(d)
+            guard current(token) else { return }
+            permission = grant
+            guard grant == .allowed else {
+                stage = .idle
+                note = "未确认本机重启权限，请在 Mac 上核对可信设备。"
                 return
             }
             if d.recovery == .managed {
@@ -820,11 +985,27 @@ enum AccessFailure: Error {
                 trialReturn = nil
             }
             stage = .authorizing
+            note = "请在本机确认重启，尚未发送请求。"
             do {
                 var key = try await services.restartApproval(d)
                 defer { key.resetBytes(in: 0..<key.count) }
                 guard current(token) else { return }
                 services.invalidate()
+                stage = .checking
+                note = "确认接收端仍在线，正在核对启动标识。"
+                let latestMarker = await services.bootMarker(d)
+                guard current(token) else { return }
+                let latestGrant = await services.permission(d)
+                guard current(token) else { return }
+                permission = latestGrant
+                guard latestGrant == .allowed, latestMarker == marker, online() else {
+                    throttle()
+                    stage = .idle
+                    evidence = nil
+                    checkedAt = nil
+                    note = "接收端已断开、启动标识变化或确认超时，未发送重启请求。请重新检查。"
+                    return
+                }
                 guard key.count == 32,
                     updateTask(
                         RecoveryRecord(
@@ -835,6 +1016,9 @@ enum AccessFailure: Error {
                     return
                 }
                 stage = .restarting
+                note = "正在发送重启请求，等待 Mac 确认。"
+                evidence = nil
+                checkedAt = nil
                 let result = await services.restart(d, key, marker)
                 guard current(token) else { return }
                 if result == .accepted {
@@ -842,7 +1026,9 @@ enum AccessFailure: Error {
                     r?.acknowledged = true
                     _ = updateTask(r)
                 } else if result != .uncertain {
+                    throttle()
                     stage = .idle
+                    if result == .changed { _ = noteEvidence(.receiverChanged) }
                     note = result == .changed ? "接收端身份已变化，未提交。" : "未获接收端确认，请检查两端版本、单机模式、配对和权限。"
                     _ = updateTask(nil)
                     return
@@ -856,7 +1042,9 @@ enum AccessFailure: Error {
                     return
                 }
                 stage = .recovering
-                note = "等待 Mac 重新上线。若已在目标端取消，请结束跟踪。"
+                note = result == .accepted
+                    ? "Mac 已接收请求，等待重启并重新上线。"
+                    : "尚未收到回执，正在核实设备状态，不会重复发送。"
                 let tracked = snapshot ?? d
                 worker = Task {
                     if tracked.recovery == .managed {
@@ -869,6 +1057,7 @@ enum AccessFailure: Error {
                 guard current(token) else { return }
                 services.invalidate()
                 stage = .idle
+                throttle()
                 note = "重启授权未完成，未提交请求。请检查本机身份验证与配对。"
             }
         }
