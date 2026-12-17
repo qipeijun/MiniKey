@@ -719,8 +719,15 @@
                                         .textFieldStyle(.roundedBorder)
                                         .disabled(working)
                                         .onSubmit { triggerEnable() }
-                                    Button(working ? "验证中…" : "一键开启") {
+                                    Button {
                                         triggerEnable()
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            if working {
+                                                MKOrbitSpinner(color: .white, size: 13, lineWidth: 1.8)
+                                            }
+                                            Text(working ? "验证中…" : "一键开启")
+                                        }
                                     }
                                     .buttonStyle(.borderedProminent)
                                     .tint(MKTheme.brand)
@@ -764,8 +771,12 @@
                         .background(MKTheme.subtleFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                 } else {
-                    ProgressView("正在检查本机文件保险箱状态…")
-                        .controlSize(.small)
+                    HStack(spacing: 8) {
+                        MKOrbitSpinner(size: 14, lineWidth: 2)
+                        Text("正在检查本机文件保险箱状态…")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 if !feedback.isEmpty {

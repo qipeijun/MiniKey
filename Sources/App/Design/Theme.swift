@@ -251,6 +251,183 @@ struct Panel<Content: View>: View {
     }
 }
 
+/// 精致呼吸信标圆点：活跃时向外柔和扩散水波纹光环，开启「减弱动态效果」时保持静止。
+struct MKBeaconDot: View {
+    let color: Color
+    var active: Bool = false
+    var size: CGFloat = 8
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var ripple = false
+
+    var body: some View {
+        ZStack {
+            if active && !reduceMotion {
+                Circle()
+                    .fill(color.opacity(ripple ? 0 : 0.45))
+                    .frame(width: size, height: size)
+                    .scaleEffect(ripple ? 2.5 : 1.0)
+                    .onAppear {
+                        ripple = false
+                        withAnimation(.easeOut(duration: 1.5).repeatForever(autoreverses: false)) {
+                            ripple = true
+                        }
+                    }
+                    .onDisappear { ripple = false }
+            }
+            Circle()
+                .fill(color)
+                .frame(width: size, height: size)
+        }
+        .frame(width: size * 2.2, height: size * 2.2)
+    }
+}
+
+/// 迷你旋转光弧加载指示器，替代生硬的系统小菊花，适用于按钮内与轻量行内提示。
+struct MKOrbitSpinner: View {
+    var color: Color = MKTheme.brand
+    var size: CGFloat = 16
+    var lineWidth: CGFloat = 2.2
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var angle: Double = 0
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(color.opacity(0.18), lineWidth: lineWidth)
+            Circle()
+                .trim(from: 0.08, to: 0.72)
+                .stroke(
+                    AngularGradient(
+                        gradient: Gradient(colors: [color.opacity(0.05), color]),
+                        center: .center,
+                        startAngle: .degrees(30),
+                        endAngle: .degrees(260)
+                    ),
+                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                )
+                .rotationEffect(.degrees(reduceMotion ? 0 : angle))
+        }
+        .frame(width: size, height: size)
+        .onAppear {
+            guard !reduceMotion else { return }
+            angle = 0
+            withAnimation(.linear(duration: 0.95).repeatForever(autoreverses: false)) {
+                angle = 360
+            }
+        }
+        .onDisappear { angle = 0 }
+    }
+}
+
+/// 归航轨道光环徽章：中心为语义图标，外圈为平滑流光扫描弧与柔和呼吸光晕。
+struct MKRadarRing: View {
+    let systemImage: String
+    var tint: Color = MKTheme.brand
+    var active: Bool = true
+    var size: CGFloat = 44
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var rotation: Double = 0
+    @State private var pulse = false
+
+    var body: some View {
+        ZStack {
+            if active && !reduceMotion {
+                Circle()
+                    .fill(tint.opacity(pulse ? 0.03 : 0.16))
+                    .frame(width: size, height: size)
+                    .scaleEffect(pulse ? 1.24 : 0.96)
+            }
+            Circle()
+                .fill(tint.opacity(0.12))
+                .frame(width: size, height: size)
+            Circle()
+                .stroke(tint.opacity(0.18), lineWidth: 2)
+                .frame(width: size, height: size)
+            if active {
+                Circle()
+                    .trim(from: 0.05, to: 0.68)
+                    .stroke(
+                        AngularGradient(
+                            gradient: Gradient(colors: [tint.opacity(0.0), tint.opacity(0.55), tint]),
+                            center: .center,
+                            startAngle: .degrees(18),
+                            endAngle: .degrees(250)
+                        ),
+                        style: StrokeStyle(lineWidth: 2.5, lineCap: .round)
+                    )
+                    .frame(width: size, height: size)
+                    .rotationEffect(.degrees(reduceMotion ? 0 : rotation))
+            }
+            Image(systemName: systemImage)
+                .font(.system(size: size * 0.42, weight: .semibold))
+                .foregroundStyle(tint)
+        }
+        .frame(width: size, height: size)
+        .onAppear { startAnimations() }
+        .onChange(of: active) { _, _ in startAnimations() }
+    }
+
+    private func startAnimations() {
+        guard active, !reduceMotion else {
+            rotation = 0
+            pulse = false
+            return
+        }
+        rotation = 0
+        pulse = false
+        withAnimation(.linear(duration: 1.35).repeatForever(autoreverses: false)) {
+            rotation = 360
+        }
+        withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: true)) {
+            pulse = true
+        }
+    }
+}
+
+/// 超细流光扫描进度条，优雅呈现不确定等待时长（如等待 Mac 重启与上线）。
+struct MKShimmerProgressBar: View {
+    var tint: Color = MKTheme.brand
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var offsetRatio: CGFloat = -0.45
+
+    var body: some View {
+        GeometryReader { proxy in
+            let width = max(proxy.size.width, 1)
+            let highlightWidth = max(width * 0.36, 48)
+            ZStack(alignment: .leading) {
+                Capsule(style: .continuous)
+                    .fill(tint.opacity(0.14))
+                if reduceMotion {
+                    Capsule(style: .continuous)
+                        .fill(tint.opacity(0.55))
+                        .frame(width: highlightWidth)
+                        .frame(maxWidth: .infinity)
+                } else {
+                    Capsule(style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [tint.opacity(0.05), tint, tint.opacity(0.05)],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: highlightWidth)
+                        .offset(x: offsetRatio * width)
+                        .onAppear {
+                            offsetRatio = -0.42
+                            withAnimation(.easeInOut(duration: 1.55).repeatForever(autoreverses: false)) {
+                                offsetRatio = 1.06
+                            }
+                        }
+                        .onDisappear { offsetRatio = -0.42 }
+                }
+            }
+            .clipShape(Capsule(style: .continuous))
+        }
+        .frame(height: 4)
+    }
+}
+
 /// 状态胶囊徽章，支持在浅色表面或深色设备舱内呈现。
 struct StatusPill: View {
     let title: String
@@ -260,16 +437,17 @@ struct StatusPill: View {
     var pulsing: Bool = false
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             if let systemImage {
-                Image(systemName: systemImage)
-                    .font(.caption2.weight(.semibold))
-                    .symbolEffect(.pulse, isActive: pulsing)
+                if pulsing {
+                    MKOrbitSpinner(color: onDark ? .white : tone.foreground, size: 12, lineWidth: 1.8)
+                } else {
+                    Image(systemName: systemImage)
+                        .font(.caption2.weight(.semibold))
+                }
             } else {
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 7, height: 7)
-                    .opacity(pulsing ? 0.55 : 1)
+                MKBeaconDot(color: dotColor, active: pulsing, size: 7)
+                    .frame(width: 11, height: 11)
             }
             Text(title)
                 .font(.caption.weight(.semibold))
@@ -308,19 +486,22 @@ private struct StatusPillChrome: ViewModifier {
     }
 }
 
-/// 统一高权重主按钮，支持品牌青与危险红两种语义；在 iOS/macOS 26+ 自动启用原生 Liquid Glass。
+/// 统一高权重主按钮，支持品牌青与危险红两种语义及内置加载态；在 iOS/macOS 26+ 自动启用原生 Liquid Glass。
 struct PrimaryActionButton: View {
     let title: String
     var systemImage: String? = nil
     var role: ButtonRole? = nil
     var tint: Color = MKTheme.brand
+    var loading: Bool = false
     var disabled: Bool = false
     let action: () -> Void
 
     var body: some View {
         Button(role: role, action: action) {
             HStack(spacing: 8) {
-                if let systemImage {
+                if loading {
+                    MKOrbitSpinner(color: .white, size: 16, lineWidth: 2)
+                } else if let systemImage {
                     Image(systemName: systemImage)
                         .font(.body.weight(.semibold))
                 }
@@ -332,7 +513,7 @@ struct PrimaryActionButton: View {
         }
         .mkGlassButtonStyle(prominent: true, tint: role == .destructive ? .red : tint)
         .controlSize(.large)
-        .disabled(disabled)
+        .disabled(disabled || loading)
     }
 }
 

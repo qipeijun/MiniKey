@@ -601,24 +601,41 @@ import SwiftUI
     }
 
     private var busyProgressCard: some View {
-        SurfaceCard(spacing: 14) {
-            HStack(spacing: 12) {
-                Image(systemName: flow.stage == .waiting ? "wifi.exclamationmark" : "antenna.radiowaves.left.and.right")
-                    .font(.title2)
-                    .foregroundStyle(MKTheme.brand)
-                    .symbolEffect(.pulse, isActive: true)
+        let symbol: String = {
+            switch flow.stage {
+            case .waiting: return "wifi.exclamationmark"
+            case .authorizing: return "faceid"
+            case .restarting: return "arrow.clockwise"
+            case .sending: return "lock.open.fill"
+            case .saving: return "key.fill"
+            default: return "antenna.radiowaves.left.and.right"
+            }
+        }()
+        let tint: Color = flow.stage == .waiting ? .orange : MKTheme.brand
+
+        return SurfaceCard(spacing: 14) {
+            HStack(spacing: 14) {
+                MKRadarRing(
+                    systemImage: symbol,
+                    tint: tint,
+                    active: flow.stage != .waiting,
+                    size: 46
+                )
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(flow.testingConnection ? "正在测试连接（不会重启）" : stepTitle).font(.headline)
+                    Text(flow.testingConnection ? "正在测试连接（不会重启）" : stepTitle)
+                        .font(.headline)
                     if !flow.note.isEmpty {
                         Text(flow.note)
                             .font(.callout)
                             .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                Spacer()
-                if flow.stage != .waiting {
-                    ProgressView().controlSize(.regular)
-                }
+                Spacer(minLength: 0)
+            }
+
+            if flow.stage != .waiting {
+                MKShimmerProgressBar(tint: tint)
             }
 
             if flow.stage == .waiting {

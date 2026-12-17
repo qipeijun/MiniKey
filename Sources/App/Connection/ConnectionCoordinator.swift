@@ -681,14 +681,14 @@ enum AccessFailure: Error {
             stage = ticket.interrupted == nil ? .awaitingRestart : .recovering
             if ticket.interrupted == nil {
                 note = ticket.acknowledged
-                    ? "Mac 正在倒计时并关闭系统…（\(round)/\(maxRounds)）"
-                    : "正在确认 Mac 是否开始重启…（\(round)/\(maxRounds)）"
+                    ? "Mac 正在 10 秒倒计时并关闭系统，请稍候…"
+                    : "正在确认 Mac 是否已开始重启…"
             } else if ticket.returned != nil || desktopEndpoint != nil {
-                note = "Mac 已开机到登录界面！请点下方按钮打开远程桌面登录，登录后自动上线…（\(round)/\(maxRounds)）"
+                note = "Mac 已开机到登录界面！请点下方按钮打开远程桌面登录。"
             } else if ticket.unlockRequestedAt != nil {
-                note = "磁盘密码已提交，等待 Mac 继续开机上线…（\(round)/\(maxRounds)）"
+                note = "磁盘密码已提交，Mac 正在继续开机上线…"
             } else {
-                note = "Mac 正在重启，等待重新上线…（\(round)/\(maxRounds)）"
+                note = "Mac 正在重启中，通常需要 1～2 分钟，自动检测上线…"
             }
 
             if round > 1 || ticket.interrupted == nil {
@@ -1225,7 +1225,7 @@ enum AccessFailure: Error {
             if i > 1 { await services.rest() }
             guard current(token) else { return }
             if ContinuousClock.now >= deadline { break }
-            note = wait ? "正在等待 Mac 上线…（\(i)/\(limit)）" : "正在检查 Mac 状态…"
+            note = wait ? "正在自动等待 Mac 上线…" : "正在检查 Mac 状态…"
             let verified = await services.verify(d)
             guard current(token) else { return }
             if verified == .unavailable {

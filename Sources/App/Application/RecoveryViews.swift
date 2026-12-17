@@ -23,6 +23,11 @@ import SwiftUI
             SurfaceCard(spacing: 16) {
                 header(pending)
 
+                if flow.busy && flow.stage != .waiting {
+                    MKShimmerProgressBar(tint: headerAccent(pending))
+                        .transition(.opacity)
+                }
+
                 if !flow.note.isEmpty && flow.stage != .restarting && flow.stage != .sending {
                     banner(flow.note, tone: noteTone)
                 }
@@ -39,6 +44,65 @@ import SwiftUI
 
                 footer(pending)
             }
+            .animation(.snappy(duration: 0.25), value: flow.busy)
+        }
+    }
+
+    private func headerAccent(_ pending: RecoveryRecord) -> Color {
+        if flow.evidence == .locked { return .orange }
+        if flow.desktopEndpoint != nil || pending.returned != nil { return .green }
+        return MKTheme.brand
+    }
+
+    private func headerSymbol(_ pending: RecoveryRecord) -> String {
+        if flow.stage == .restarting || flow.stage == .sending { return "paperplane.fill" }
+        if flow.evidence == .locked { return "lock.fill" }
+        if flow.desktopEndpoint != nil || pending.returned != nil { return "desktopcomputer" }
+        if flow.stage == .awaitingRestart { return "power" }
+        return "macmini.fill"
+    }
+
+    private func headerTitle(_ pending: RecoveryRecord) -> String {
+        if flow.evidence == .locked { return "Mac 等待输入开机密码" }
+        if flow.desktopEndpoint != nil || pending.returned != nil { return "Mac 已到达登录界面" }
+        if flow.stage == .awaitingRestart { return "等待 Mac 开始重启" }
+        return pending.action == .restart ? "正在重启 Mac" : "正在解锁磁盘"
+    }
+
+    private func header(_ pending: RecoveryRecord) -> some View {
+        let accent = headerAccent(pending)
+        return HStack(alignment: .center, spacing: 12) {
+            MKRadarRing(
+                systemImage: headerSymbol(pending),
+                tint: accent,
+                active: flow.busy && flow.stage != .waiting,
+                size: 44
+            )
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(headerTitle(pending))
+                    .font(.headline)
+                Text("发起于 \(pending.started.formatted(date: .omitted, time: .shortened)) · \(pending.route.title)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 6)
+
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let elapsed = max(0, Int(context.date.timeIntervalSince(pending.started)))
+                let minutes = elapsed / 60
+                let seconds = elapsed % 60
+                Text(String(format: "%02d:%02d", minutes, seconds))
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(flow.busy ? accent : .secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(
+                        (flow.busy ? accent.opacity(0.12) : MKTheme.subtleFill),
+                        in: Capsule(style: .continuous)
+                    )
+            }
         }
     }
 
@@ -49,46 +113,10 @@ import SwiftUI
         if flow.evidence == .locked || flow.outcome == .uncertain {
             return .warning
         }
-        if flow.evidence == .system || flow.outcome == .unlocked || flow.outcome == .normal {
+        if flow.evidence == .system || flow.outcome == .unlocked || flow.outcome == .normal || flow.desktopEndpoint != nil {
             return .online
         }
         return .active
-    }
-
-    private func header(_ pending: RecoveryRecord) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(pending.action == .restart ? "正在重启 Mac" : "正在解锁磁盘")
-                    .font(.headline)
-                Text("发起于 \(pending.started.formatted(date: .omitted, time: .shortened)) · \(pending.route.title)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            if flow.busy {
-                StatusPill(title: stepShortTitle, systemImage: "arrow.triangle.2.circlepath", tone: .active, pulsing: true)
-            } else if flow.evidence == .locked {
-                StatusPill(title: "请解锁磁盘", tone: .warning)
-            } else if flow.desktopEndpoint != nil || pending.returned != nil {
-                StatusPill(title: "可登录桌面", tone: .online)
-            } else {
-                StatusPill(title: "等待中", tone: .warning)
-            }
-        }
-    }
-
-    private var stepShortTitle: String {
-        switch flow.stage {
-        case .checking: return "检查中"
-        case .restarting: return "发送中"
-        case .awaitingRestart: return "倒计时中"
-        case .recovering: return "等待上线"
-        case .authorizing: return "等待确认"
-        case .sending: return "提交中"
-        case .saving: return "保存中"
-        case .waiting: return "等待网络"
-        default: return "处理中"
-        }
     }
 
     private func banner(_ text: String, tone: MKStatusTone) -> some View {
@@ -125,8 +153,11 @@ import SwiftUI
         return TimelineRow(state: sending ? .active : (acknowledged ? .completed : .attention), isLast: false) {
             VStack(alignment: .leading, spacing: 4) {
                 if sending {
-                    ProgressView(flow.stage == .restarting ? "正在发送重启命令…" : "正在提交开机密码…")
-                        .controlSize(.small)
+                    HStack(spacing: 8) {
+                        MKOrbitSpinner(size: 14, lineWidth: 2)
+                        Text(flow.stage == .restarting ? "正在发送重启命令…" : "正在提交开机密码…")
+                            .font(.subheadline.weight(.semibold))
+                    }
                 } else {
                     Text(title)
                         .font(.subheadline.weight(.semibold))
@@ -177,7 +208,7 @@ import SwiftUI
                                 .mkGlassButtonStyle(prominent: true, tint: MKTheme.brand)
                                 .controlSize(.small)
                         } else {
-                            ProgressView().controlSize(.small)
+                            MKOrbitSpinner(size: 13, lineWidth: 1.8)
                             Text(busyDescription).font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -221,12 +252,12 @@ import SwiftUI
 
     private var busyDescription: String {
         switch flow.stage {
-        case .checking: return "正在检查 Mac 状态…"
+        case .checking: return "正在核验连接状态…"
         case .restarting: return "正在发送重启命令…"
-        case .awaitingRestart: return "等待 Mac 倒计时并关机…"
-        case .recovering: return "正在自动检测 Mac 上线…"
+        case .awaitingRestart: return "等待 Mac 倒计时结束…"
+        case .recovering: return "持续检测上线中…"
         case .authorizing: return "等待面容或指纹确认…"
-        case .sending: return "正在提交密码…"
+        case .sending: return "正在提交开机密码…"
         case .saving: return "正在保存密码到钥匙串…"
         default: return "处理中…"
         }
@@ -377,12 +408,7 @@ private struct TimelineRow<Content: View>: View {
                             .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(.white)
                     } else if state == .active || state == .attention {
-                        Circle()
-                            .fill(state.color.opacity(0.2))
-                            .frame(width: 18, height: 18)
-                        Circle()
-                            .fill(state.color)
-                            .frame(width: 9, height: 9)
+                        MKBeaconDot(color: state.color, active: true, size: 8)
                     } else {
                         Circle()
                             .strokeBorder(state.color, lineWidth: 1.5)
