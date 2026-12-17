@@ -116,7 +116,7 @@ enum AccessFailure: Error {
             guard listGeneration == generation, !Task.isCancelled, canSwitchDevice else { return }
             await withTaskGroup(of: Void.self) { group in
                 for d in targets[start..<min(start + 3, targets.count)] {
-                    group.addTask { @MainActor in
+                    group.addTask {
                         await self.checkListDevice(d, generation: generation)
                     }
                 }
