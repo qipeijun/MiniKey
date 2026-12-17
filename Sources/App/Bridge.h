@@ -19,3 +19,5 @@ int MKStartPairing(int managed, const char *marker, const char *host, const unsi
 int MKSetInvitation(const char *token);
 int MKPendingController(unsigned char *out, int n);
 int MKPairingStatus(int managed, const char *host, const char *peer, const char *controller, const char *token);
+// 0 本机 SSH 未响应，1 已写入 50 字节指纹，2 本机公钥不可用。
+int MKLocalHostFingerprint(unsigned char *out, int n);

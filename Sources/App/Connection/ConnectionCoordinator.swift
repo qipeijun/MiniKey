@@ -7,6 +7,15 @@ enum Verification: Int32 {
 }
 enum AccessFailure: Error {
     case cancelled, unavailable, missing, denied, invalid
+    var restartReason: String {
+        switch self {
+        case .missing: return "找不到本机配对密钥，请在设备设置中重新生成并配对。"
+        case .invalid: return "本机密钥与已授权公钥不一致，请重新配对。"
+        case .denied: return "身份验证或配对密钥读取失败，请检查生物识别与钥匙串权限。"
+        case .cancelled: return "身份验证已中断，确认期间请保持归航在前台。"
+        case .unavailable: return "生物识别或钥匙串暂不可用，请先解锁设备。"
+        }
+    }
     var message: String {
         switch self {
         case .cancelled: return "身份确认已取消，未提交密码。"
@@ -59,9 +68,133 @@ enum AccessFailure: Error {
         case recovering
     }
     private(set) var stage: Stage = .idle
+    private(set) var refreshingPresence = false
+    private(set) var deviceChecks: [UUID: DeviceCheck] = [:]
+    private(set) var checkingDevices = Set<UUID>()
+    private var listGeneration = UUID()
+    private var listLastRefresh: Date?
+    var canSwitchDevice: Bool { stage == .idle || stage == .needsNetwork || refreshingPresence }
+
+    func hasPending(_ d: Device) -> Bool { journal.get(d.id) != nil }
+
+    @discardableResult func selectDevice(_ d: Device) -> Bool {
+        guard canSwitchDevice, library.devices.contains(d) else { return false }
+        if library.current?.id == d.id { return true }
+        var next = library
+        next.selected = d.id
+        return replace(next)
+    }
+
+    func lastCheck(_ d: Device) -> DeviceCheck? {
+        if library.current == d, let checkedAt, let evidence,
+            checkedAt >= (deviceChecks[d.id]?.date ?? .distantPast) {
+            return DeviceCheck(device: d, evidence: evidence, permission: permission, date: checkedAt)
+        }
+        guard let result = deviceChecks[d.id], result.device.samePlan(d),
+            result.device.controllerKey == d.controllerKey else { return nil }
+        return result
+    }
+
+    /// 列表只读检查不向当前设备的操作流程写入任何授权或启动凭据。
+    func refreshDevices(force: Bool = false, includeSelected: Bool = false) async {
+        guard canSwitchDevice, checkingDevices.isEmpty, !Task.isCancelled else { return }
+        let now = Date()
+        if let last = listLastRefresh, (0..<1).contains(now.timeIntervalSince(last)) { return }
+        let targets = library.devices.filter { d in
+            d.valid && d.identityBlocked != true && !hasPending(d)
+                && (d.id != library.current?.id || (includeSelected && !refreshingPresence))
+                && (force || lastCheck(d)?.fresh(at: now) != true)
+        }
+        guard !targets.isEmpty else { return }
+        let generation = UUID()
+        listGeneration = generation
+        listLastRefresh = now
+        checkingDevices = Set(targets.map(\.id))
+        defer { if listGeneration == generation { checkingDevices.removeAll() } }
+        // 分批执行，避免大量离线设备同时占满连接。
+        for start in stride(from: 0, to: targets.count, by: 3) {
+            guard listGeneration == generation, !Task.isCancelled, canSwitchDevice else { return }
+            await withTaskGroup(of: Void.self) { group in
+                for d in targets[start..<min(start + 3, targets.count)] {
+                    group.addTask { @MainActor in
+                        await self.checkListDevice(d, generation: generation)
+                    }
+                }
+            }
+        }
+    }
+
+    func refreshSelected() async {
+        guard !Task.isCancelled, stage == .idle, !coolingDown else { return }
+        if pending != nil { reconcile() }
+        else { refreshPresence() }
+        if stage == .checking { await worker?.value }
+    }
+
+    func refreshAllVisible() async {
+        guard stage == .idle, checkingDevices.isEmpty, !coolingDown else { return }
+        async let rows: Void = refreshDevices(force: true)
+        await refreshSelected()
+        await rows
+    }
+
+    func monitorDeviceList(includeSelected: Bool = false) async {
+        while !Task.isCancelled {
+            await refreshDevices(includeSelected: includeSelected)
+            let deadline = library.devices.compactMap { d -> Date? in
+                guard d.valid, d.identityBlocked != true, !hasPending(d),
+                    includeSelected || d.id != library.current?.id else { return nil }
+                return lastCheck(d)?.date.addingTimeInterval(30) ?? Date()
+            }.min()
+            let delay = max(5, min(30, deadline?.timeIntervalSinceNow ?? 30))
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+        }
+    }
+
+    private func checkListDevice(_ d: Device, generation: UUID) async {
+        func active() -> Bool {
+            !Task.isCancelled && generation == listGeneration && canSwitchDevice
+                && library.devices.contains(d) && !hasPending(d)
+        }
+        guard active() else { return }
+        let result = await services.verify(d)
+        guard active() else { return }
+        var state: BootEvidence
+        var grant: PairingState = .unknown
+        switch result {
+        case .verified:
+            state = .unknown
+            if d.hasReceiver {
+                let marker = await services.bootMarker(d)
+                guard active() else { return }
+                grant = await services.permission(d)
+                guard active() else { return }
+                if grant == .changed { state = .receiverChanged }
+                else if marker?.count == 32 { state = .system }
+            }
+        case .mismatch: state = .changed
+        case .cancelled: return
+        default: state = .down
+        }
+        deviceChecks[d.id] = DeviceCheck(device: d, evidence: state, permission: grant, date: Date())
+        checkingDevices.remove(d.id)
+    }
+
     private(set) var library: LibraryState
     private(set) var outcome: Outcome?
     private(set) var note = ""
+    // 独立保留未发送原因，在线状态刷新不能覆盖本次操作结果。
+    private(set) var restartError: String?
+    private var restartInProgress = false
+    func dismissRestartError() { restartError = nil }
+
+    private func stopRestart(_ reason: String) {
+        stage = .idle
+        restartInProgress = false
+        throttle()
+        restartError = reason
+        note = reason
+    }
     private(set) var resetInput = UUID()
     let monitor: StartupMonitor
     private let services: ConnectionServices
@@ -171,12 +304,17 @@ enum AccessFailure: Error {
                 return false
             }
         }
+        if let d = library.current, let result = lastCheck(d) { deviceChecks[d.id] = result }
         cancel()
         guard services.persist(next) else {
             note = "写入失败，已保留原设备档案。"
             return false
         }
         library = next
+        restartError = nil
+        deviceChecks = deviceChecks.filter { id, result in
+            next.devices.contains { $0.id == id && $0.samePlan(result.device) && $0.controllerKey == result.device.controllerKey }
+        }
         cooldown?.cancel()
         coolingDown = false
         originalBoot = nil
@@ -199,6 +337,10 @@ enum AccessFailure: Error {
         if !services.persist(library) { note = "设备状态仅在本次运行中有效，请检查存储。" }
     }
     func cancel() {
+        refreshingPresence = false
+        listGeneration = UUID()
+        checkingDevices.removeAll()
+        listLastRefresh = nil
         resetInput = UUID()
         monitor.stop()
         guard !committed else {
@@ -215,6 +357,10 @@ enum AccessFailure: Error {
         snapshot = nil
         stage = .idle
         note = tracking ? "已暂停检查，保留上次任务。" : "已取消本次操作。"
+        if restartInProgress {
+            restartInProgress = false
+            restartError = "操作已中断，未发送重启请求。请保持归航在前台。"
+        }
     }
     func leftApp() {
         resetInput = UUID()
@@ -637,6 +783,7 @@ enum AccessFailure: Error {
         snapshot = d
         outcome = nil
         stage = .checking
+        refreshingPresence = true
         note = "正在确认 Mac 是否在线"
         evidence = nil
         checkedAt = nil
@@ -645,6 +792,7 @@ enum AccessFailure: Error {
         worker = Task {
             guard current(token) else { return }
             let result = await checkPresence(d, token)
+            if request == token { refreshingPresence = false }
             guard current(token) else { return }
             if !automatic || result == nil { throttle() }
         }
@@ -932,12 +1080,15 @@ enum AccessFailure: Error {
         paused = false
         resetInput = UUID()
         monitor.stop(clear: true)
+        restartError = nil
+        restartInProgress = true
         note = "正在核实重启条件"
         outcome = nil
         evidence = nil
         checkedAt = nil
         stage = .checking
         worker = Task {
+            defer { if request == token { restartInProgress = false } }
             guard current(token) else { return }
             let check = await services.verify(d)
             guard current(token) else { return }
@@ -999,22 +1150,30 @@ enum AccessFailure: Error {
                 guard current(token) else { return }
                 permission = latestGrant
                 guard latestGrant == .allowed, latestMarker == marker, online() else {
-                    throttle()
-                    stage = .idle
-                    evidence = nil
+                    let reason: String
+                    if latestGrant == .changed { reason = "接收端身份变化，请在 Mac 上核实。" }
+                    else if latestGrant == .denied { reason = "这台手机的权限已撤销，请重新扫码配对。" }
+                    else if latestMarker == nil || latestGrant != .allowed { reason = "未收到 Mac 的复查回执，请检查网络和接收状态。" }
+                    else if latestMarker != marker { reason = "Mac 启动标识已改变，请重新检查。" }
+                    else { reason = "本次确认超时，请重新检查。" }
+                    evidence = latestGrant == .changed ? .receiverChanged : nil
                     checkedAt = nil
-                    note = "接收端已断开、启动标识变化或确认超时，未发送重启请求。请重新检查。"
+                    stopRestart("未发送重启请求。" + reason)
                     return
                 }
-                guard key.count == 32,
-                    updateTask(
+                guard key.count == 32 else {
+                    stopRestart("未发送重启请求。本机配对密钥无效，请重新配对。")
+                    return
+                }
+                guard updateTask(
                         RecoveryRecord(
                             action: .restart, started: Date(), route: RoutePlanner.select(d),
                             origin: marker))
                 else {
-                    stage = .idle
+                    stopRestart("未发送重启请求。" + note)
                     return
                 }
+                restartInProgress = false
                 stage = .restarting
                 note = "正在发送重启请求，等待 Mac 确认。"
                 evidence = nil
@@ -1029,7 +1188,12 @@ enum AccessFailure: Error {
                     throttle()
                     stage = .idle
                     if result == .changed { _ = noteEvidence(.receiverChanged) }
-                    note = result == .changed ? "接收端身份已变化，未提交。" : "未获接收端确认，请检查两端版本、单机模式、配对和权限。"
+                    switch result {
+                    case .changed: note = "接收端身份已变化，未提交。请在 Mac 上核实。"
+                    case .offline: note = "发送前连接中断，未发送重启请求。请检查 Mac 接收状态。"
+                    default: note = "未通过 Mac 接收端确认。请核对可信设备、接收模式和配对密钥。"
+                    }
+                    restartError = note
                     _ = updateTask(nil)
                     return
                 }
@@ -1056,9 +1220,7 @@ enum AccessFailure: Error {
             } catch {
                 guard current(token) else { return }
                 services.invalidate()
-                stage = .idle
-                throttle()
-                note = "重启授权未完成，未提交请求。请检查本机身份验证与配对。"
+                stopRestart("未发送重启请求。" + ((error as? AccessFailure) ?? .denied).restartReason)
             }
         }
     }

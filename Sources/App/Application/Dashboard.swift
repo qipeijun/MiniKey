@@ -31,7 +31,10 @@ import SwiftUI
     @State private var password = ""
     @State private var save = false
     @State private var manual = false
-    @State private var remove = false
+    @State private var removal: Device?
+    @State private var showDevices = false
+    @State private var editAfterList: Device?
+    @State private var removeAfterList: Device?
     @State private var review = false
     @State private var showHelp = false
     @State private var showUpdate = false
@@ -85,7 +88,7 @@ import SwiftUI
                 .presentationDetents([.medium, .large])
         }
         .sheet(item: $draft, onDismiss: {
-            if phase == .active && flow.checkedAt == nil { refreshCurrentDevice() }
+            if phase == .active { refreshCurrentDevice() }
         }) { value in
             Editor(
                 draft: value,
@@ -94,8 +97,33 @@ import SwiftUI
                 onSave: update
             )
         }
-        .confirmationDialog("移除设备并删除归航在本机保存的密码？", isPresented: $remove, titleVisibility: .visible) {
-            Button("移除设备", role: .destructive) { deleteSelected() }
+        .sheet(isPresented: $showDevices, onDismiss: {
+            if let edit = editAfterList {
+                openImportInEditor = false
+                draft = edit
+                editAfterList = nil
+            } else if let target = removeAfterList {
+                removal = target
+                removeAfterList = nil
+            } else { refreshCurrentDevice() }
+        }) {
+            DeviceManager(flow: flow, edit: { editAfterList = $0 }, remove: { removeAfterList = $0 })
+        }
+        .confirmationDialog("移除「" + (removal?.name ?? "") + "」并删除本机保存的密码和配对密钥？",
+            isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }),
+            titleVisibility: .visible, presenting: removal
+        ) { target in
+            Button("移除设备", role: .destructive) { deleteDevice(target) }
+        } message: { target in
+            Text(target.endpoint + " · 不会撤销其他手机的权限。")
+        }
+        .alert("重启未启动", isPresented: Binding(
+            get: { flow.restartError != nil && phase == .active },
+            set: { if !$0 { flow.dismissRestartError() } }
+        )) {
+            Button("知道了", role: .cancel) { flow.dismissRestartError() }
+        } message: {
+            Text(flow.restartError ?? "")
         }
         .alert("请在 Mac 本机比对 ED25519 指纹", isPresented: $review) {
             Button("已核对，仅复查主机") { flow.begin(quick: false, review: true) }
@@ -142,7 +170,7 @@ import SwiftUI
         .onChange(of: flow.statusExpired) { _, expired in
             guard expired, phase == .active, actionTab == .restart, flow.pending == nil,
                 password.isEmpty, !focused, !showDrillSheet, !showHelp, !showUpdate,
-                !showCode, !review, !remove, !finish, flow.outcome == nil else { return }
+                !showCode, !review, removal == nil, !finish, flow.outcome == nil else { return }
             refreshCurrentDevice()
         }
         .onChange(of: flow.evidence) { _, evidence in
@@ -180,7 +208,7 @@ import SwiftUI
     }
 
     private func refreshCurrentDevice() {
-        guard !flow.busy, draft == nil else { return }
+        guard !flow.busy, draft == nil, !showDevices, removal == nil else { return }
         if flow.pending != nil { flow.reconcile() }
         else { flow.refreshPresence(automatic: true) }
     }
@@ -213,6 +241,10 @@ import SwiftUI
                 .frame(maxWidth: .infinity)
             }
             .background(MKTheme.canvas)
+            .refreshable {
+                guard phase == .active, !flow.busy, !focused, draft == nil, password.isEmpty else { return }
+                await flow.refreshSelected()
+            }
             .animation(.snappy(duration: 0.28), value: flow.stage)
             .animation(.snappy(duration: 0.28), value: flow.pending != nil)
             .animation(.snappy(duration: 0.28), value: flow.evidence)
@@ -221,6 +253,10 @@ import SwiftUI
                     ["devices", "unlock", "status"].contains(path), !flow.busy, draft == nil
                 else { return }
                 reset()
+                if path == "devices" && flow.library.current != nil {
+                    showDevices = true
+                    return
+                }
                 if path == "unlock" {
                     actionTab = .unlock
                 }
@@ -242,6 +278,12 @@ import SwiftUI
     private var toolbarContent: some ToolbarContent {
         ToolbarItemGroup(placement: .automatic) {
             #if os(iOS)
+                if !flow.library.devices.isEmpty {
+                    Button("我的设备", systemImage: "laptopcomputer.and.iphone") {
+                        reset()
+                        showDevices = true
+                    }.disabled(!flow.canSwitchDevice)
+                }
                 Menu {
                     Button("使用说明", systemImage: "questionmark.circle") { showHelp = true }
                     Button("检查更新", systemImage: "arrow.down.circle") { showUpdate = true }
@@ -283,27 +325,9 @@ import SwiftUI
 
             MKGlassContainer(spacing: 8) {
                 HStack(alignment: .center, spacing: 10) {
-                    Menu {
-                        ForEach(flow.library.devices) { item in
-                            Button {
-                                var next = flow.library
-                                next.selected = item.id
-                                reset()
-                                flow.replace(next)
-                            } label: {
-                                Label(
-                                    item.name,
-                                    systemImage: item.id == d.id ? "checkmark" : "desktopcomputer")
-                            }
-                        }
-                        Divider()
-                        Button {
-                            reset()
-                            openImportInEditor = false
-                            draft = Device()
-                        } label: {
-                            Label("添加新设备…", systemImage: "plus")
-                        }
+                    Button {
+                        reset()
+                        showDevices = true
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "macmini.fill")
@@ -311,6 +335,10 @@ import SwiftUI
                             Text(d.name)
                                 .font(.headline)
                                 .lineLimit(1)
+                            if flow.library.devices.count > 1 {
+                                Text("\(flow.library.devices.count)").font(.caption.bold())
+                                    .padding(.horizontal, 6).background(.white.opacity(0.2), in: Capsule())
+                            }
                             Image(systemName: "chevron.up.chevron.down")
                                 .font(.caption2.weight(.bold))
                                 .opacity(0.8)
@@ -320,6 +348,7 @@ import SwiftUI
                         .mkHeroGlassCapsule(interactive: true)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("切换与管理设备，当前为 " + d.name)
 
                     Spacer(minLength: 6)
 
@@ -365,7 +394,7 @@ import SwiftUI
                         }
                         Divider()
                         Button(role: .destructive) {
-                            remove = true
+                            removal = d
                         } label: {
                             Label("移除设备", systemImage: "trash")
                         }
@@ -1166,7 +1195,7 @@ import SwiftUI
         var next = flow.library
         guard !flow.busy, d.valid else { return false }
         if let old = next.devices.first(where: { $0.id == d.id }) {
-            if flow.pending != nil
+            if flow.hasPending(old)
                 && (old.account != d.account || old.host != d.host || old.relay != d.relay
                     || old.receiverKey != d.receiverKey || old.recovery != d.recovery)
             {
@@ -1206,9 +1235,9 @@ import SwiftUI
         if update(changed) { flow.report("已移除本机快捷解锁记录。") }
     }
 
-    private func deleteSelected() {
-        guard let d = flow.library.current, !flow.busy else { return }
-        guard flow.pending == nil else {
+    private func deleteDevice(_ d: Device) {
+        guard flow.library.devices.contains(d), !flow.busy else { return }
+        guard !flow.hasPending(d) else {
             flow.report("请先核实并结束未决操作。")
             return
         }
@@ -1222,8 +1251,124 @@ import SwiftUI
         }
         var next = flow.library
         next.devices.removeAll { $0.id == d.id }
-        next.selected = next.devices.first?.id
+        if flow.library.current?.id == d.id { next.selected = next.devices.first?.id }
         reset()
         flow.replace(next)
+    }
+}
+
+/// 侧边栏和设备管理页共用状态展示，过期记录保留时间，避免误读为实时在线。
+@MainActor struct DeviceRow: View {
+    let flow: ConnectionCoordinator
+    let device: Device
+    let selected: Bool
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 5)) { context in
+            let result = flow.lastCheck(device)
+            let checking = flow.checkingDevices.contains(device.id)
+                || (flow.library.current?.id == device.id && flow.refreshingPresence)
+            let state = status(result, now: context.date)
+            HStack(spacing: 10) {
+                Image(systemName: selected ? "checkmark.circle.fill" : "macmini.fill")
+                    .foregroundStyle(selected ? MKTheme.brand : .secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(device.name).font(.body.weight(.medium)).lineLimit(1)
+                    Text(RoutePlanner.select(device).title + " · " + device.endpoint)
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    HStack(spacing: 5) {
+                        if checking { ProgressView().controlSize(.mini) }
+                        else { Circle().fill(state.1.foreground).frame(width: 7, height: 7) }
+                        Text(checking ? "检查中" : state.0)
+                        if let result {
+                            Text(result.date, format: .dateTime.hour().minute().second())
+                                .monospacedDigit().foregroundStyle(.secondary)
+                        }
+                    }.font(.caption2)
+                }
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+        }
+    }
+
+    private func status(_ check: DeviceCheck?, now: Date) -> (String, MKStatusTone) {
+        if device.identityBlocked == true { return ("身份待复核", .danger) }
+        if !device.valid { return ("待完善配置", .warning) }
+        if flow.hasPending(device) { return ("有待核实操作", .warning) }
+        guard let check else { return ("尚未检查", .neutral) }
+        guard check.fresh(at: now) else { return ("状态已过期", .neutral) }
+        switch check.evidence {
+        case .system: return (check.title, check.permission == .allowed ? .online : .warning)
+        case .changed, .receiverChanged: return (check.title, .danger)
+        case .down, .locked: return (check.title, .warning)
+        case .unknown: return (check.title, .neutral)
+        }
+    }
+}
+
+@MainActor private struct DeviceManager: View {
+    let flow: ConnectionCoordinator
+    let edit: (Device) -> Void
+    let remove: (Device) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
+    @State private var search = ""
+
+    private var matches: [Device] {
+        flow.library.devices.filter { item in
+            search.isEmpty || [item.name, item.endpoint, RoutePlanner.select(item).title]
+                .contains { $0.localizedCaseInsensitiveContains(search) }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("受控 Mac（\(flow.library.devices.count)）") {
+                    ForEach(matches) { item in
+                        HStack {
+                            Button {
+                                if flow.selectDevice(item) { dismiss() }
+                            } label: {
+                                DeviceRow(flow: flow, device: item, selected: flow.library.current?.id == item.id)
+                            }.buttonStyle(.plain).disabled(!flow.canSwitchDevice)
+                            Menu {
+                                Button("编辑设备与配对", systemImage: "pencil") { edit(item); dismiss() }
+                                Button("移除设备", systemImage: "trash", role: .destructive) { remove(item); dismiss() }
+                                    .disabled(flow.hasPending(item))
+                            } label: {
+                                Image(systemName: "ellipsis.circle").font(.title3).padding(6)
+                            }
+                            .accessibilityLabel("管理 " + item.name)
+                            .disabled(flow.busy)
+                        }.padding(.vertical, 4)
+                    }
+                    if matches.isEmpty { Text("没有匹配的设备").foregroundStyle(.secondary) }
+                }
+                Button("添加设备", systemImage: "plus") { edit(Device()); dismiss() }
+                    .disabled(flow.busy)
+            }
+            .searchable(text: $search, prompt: "搜索名称、地址或线路")
+            .navigationTitle("我的设备")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("刷新全部", systemImage: "arrow.clockwise") {
+                        Task { await flow.refreshAllVisible() }
+                    }.disabled(!flow.checkingDevices.isEmpty || flow.busy)
+                }
+            }
+            .refreshable { await flow.refreshAllVisible() }
+            .task(id: phase) {
+                guard phase == .active else { return }
+                await flow.monitorDeviceList(includeSelected: true)
+            }
+        }
+        #if os(macOS)
+            .frame(minWidth: 430, minHeight: 420)
+        #endif
     }
 }

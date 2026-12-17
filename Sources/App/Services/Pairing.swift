@@ -43,6 +43,8 @@ import SwiftUI
         var item: CFTypeRef?
         let status = SecItemCopyMatching(q as CFDictionary, &item)
         if status == errSecItemNotFound { return nil }
+        if status == errSecUserCanceled { throw AccessFailure.cancelled }
+        if status == errSecInteractionNotAllowed { throw AccessFailure.unavailable }
         guard status == errSecSuccess, let data = item as? Data, data.count == 32 else {
             throw AccessFailure.denied
         }
@@ -74,20 +76,34 @@ import SwiftUI
         }
         return key.publicKey.rawRepresentation.base64EncodedString()
     }
-    static func approve(_ d: Device, context: LAContext) async throws -> Data {
+    static func approve(_ d: Device, context: LAContext) async throws {
         context.localizedFallbackTitle = ""
         context.touchIDAuthenticationAllowableReuseDuration = 0
         guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) else {
             throw AccessFailure.unavailable
         }
-        guard
-            try await context.evaluatePolicy(
+        do {
+            guard try await context.evaluatePolicy(
                 .deviceOwnerAuthenticationWithBiometrics,
                 localizedReason: "确认现在重启 \(d.name) · \(d.endpoint)。不会自动提交磁盘密码。")
-        else { throw AccessFailure.cancelled }
-        try Task.checkCancellation()
+            else { throw AccessFailure.cancelled }
+        } catch let error as LAError {
+            switch error.code {
+            case .userCancel, .appCancel, .systemCancel, .userFallback: throw AccessFailure.cancelled
+            case .biometryLockout, .biometryNotAvailable, .biometryNotEnrolled, .passcodeNotSet:
+                throw AccessFailure.unavailable
+            default: throw AccessFailure.denied
+            }
+        }
+    }
+
+    static func restartKey(_ d: Device, context: LAContext) throws -> Data {
         guard let key = try read("control." + d.id.uuidString, context: context) else {
             throw AccessFailure.missing
+        }
+        let publicKey = try Curve25519.Signing.PrivateKey(rawRepresentation: key).publicKey
+        guard publicKey.rawRepresentation.base64EncodedString() == d.controllerKey else {
+            throw AccessFailure.invalid
         }
         return key
     }
@@ -196,6 +212,8 @@ import SwiftUI
         @Published private(set) var config: ReceiverTrust?
         @Published private(set) var status = "尚未配对"
         @Published private(set) var countdown = 0
+        @Published private(set) var lastRequestAt: Date?
+        @Published private(set) var lastRequestResult = ""
         /// 系统已接受重启请求，等待退出或恢复接收期间禁止安装更新。
         @Published private(set) var awaitingSystemRestart = false
         @Published private(set) var failed = false
@@ -213,6 +231,7 @@ import SwiftUI
             online = false
             panel?.orderOut(nil)
             panel = nil
+            if countdown > 0 { lastRequestResult = "倒计时已取消，未请求系统重启" }
             countdown = 0
             awaitingSystemRestart = false
         }
@@ -282,6 +301,18 @@ import SwiftUI
             }
             save(proposed)
         }
+        /// 备注只在本机显示，修改时不重启监听、不改变授权。
+        func rename(_ peer: TrustedController, to name: String) {
+            guard !failed, var trust = config, let index = trust.peers.firstIndex(of: peer) else { return }
+            trust.peers[index].name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trust.valid else { warning = "请输入 1 至 48 个字符的设备名称。"; return }
+            do {
+                try Pairing.storeTrust(trust)
+                config = trust
+                warning = ""
+            } catch { warning = "未能保存名称，请检查登录钥匙串后重试。" }
+        }
+
         func revoke(_ peer: TrustedController) {
             guard let current = config, current.peers.contains(peer) else { return }
             save(current.removing(peer.key))
@@ -353,6 +384,8 @@ import SwiftUI
                     }
                     let state = MKReceiverState(0)
                     if state == 2 {
+                        lastRequestAt = Date()
+                        lastRequestResult = "已接收，正在倒计时"
                         let executed = await deliver(stamp)
                         guard generation == stamp && !Task.isCancelled else { return }
                         _ = MKReceiverState(1)
@@ -362,6 +395,7 @@ import SwiftUI
                             status = "已请求系统重启。若文稿或系统提示阻止重启，将恢复接收。"
                             do { try await Task.sleep(for: .seconds(60)) } catch { return }
                             awaitingSystemRestart = false
+                            lastRequestResult = "系统尚未退出，请检查未保存的文稿或系统提示"
                         } else {
                             status = "请求已过期或系统拒绝，未重试。"
                             do { try await Task.sleep(for: .seconds(5)) } catch { return }
@@ -386,6 +420,7 @@ import SwiftUI
             alert.title = "归航 · 远程重启"
             alert.level = .floating
             alert.hidesOnDeactivate = false
+            alert.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             if #available(macOS 26.0, *) {
                 alert.isOpaque = false
                 alert.backgroundColor = .clear
@@ -403,8 +438,13 @@ import SwiftUI
             panel?.orderOut(nil)
             panel = nil
             countdown = 0
-            guard ContinuousClock.now < limit, MKReceiverState(0) == 2 else { return false }
-            return event("restart")
+            guard ContinuousClock.now < limit, MKReceiverState(0) == 2 else {
+                lastRequestResult = "请求已过期，未请求系统重启"
+                return false
+            }
+            let accepted = event("restart")
+            lastRequestResult = accepted ? "已交给系统，等待重启" : "系统未接受请求，请检查自动化权限"
+            return accepted
         }
     }
 
@@ -510,6 +550,8 @@ import SwiftUI
         @State private var local = ""
         @State private var problem = ""
         @State private var proposal: ReceiverTrust?
+        @State private var renaming: TrustedController?
+        @State private var newName = ""
         @State private var toRemove: TrustedController?
         @State private var clearAll = false
         @State private var invite: PairingInvite?
@@ -518,6 +560,8 @@ import SwiftUI
         @State private var editingAddress = false
         @State private var confirmAddress = false
         @State private var pendingKey = ""
+        @State private var hostCheck: Task<Void, Never>?
+        @State private var sshIssue = ""
         @State private var checkingNode = false
         @State private var showAddForm = false
         @State private var detectedIPs: [LocalInterfaceAddress] = []
@@ -584,9 +628,7 @@ import SwiftUI
                 NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
             ) { _ in
                 autoLogin = SMAppService.mainApp.status == .enabled
-                if let current = invite, current.fingerprint == nil, Self.hostFingerprint() != nil,
-                    addressProblem == nil, !editingAddress, service.countdown == 0,
-                    !service.awaitingSystemRestart { showInvite() }
+                if !sshIssue.isEmpty, showAddForm, !editingAddress { showInvite() }
             }
             .onChange(of: service.config) { _, newConfig in
                 autoLogin = SMAppService.mainApp.status == .enabled
@@ -657,6 +699,14 @@ import SwiftUI
                 Button("取消", role: .cancel) {}
             } message: { peer in
                 Text(peer.name + " · " + peer.key)
+            }
+            .alert("修改设备备注", isPresented: Binding(
+                get: { renaming != nil }, set: { if !$0 { renaming = nil } }), presenting: renaming
+            ) { peer in
+                TextField("设备名称", text: $newName)
+                Button("保存") { service.rename(peer, to: newName) }
+                    .disabled(!(1...48).contains(newName.trimmingCharacters(in: .whitespacesAndNewlines).count))
+                Button("取消", role: .cancel) {}
             }
             .alert("清除本机全部可信设备？", isPresented: $clearAll) {
                 Button("清除", role: .destructive) { service.clear() }
@@ -741,6 +791,12 @@ import SwiftUI
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(MKTheme.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                if let date = service.lastRequestAt {
+                    Label("上次请求 " + date.formatted(date: .omitted, time: .standard)
+                        + " · " + service.lastRequestResult, systemImage: "clock")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
 
                 if !service.warning.isEmpty {
@@ -894,6 +950,9 @@ import SwiftUI
         }
 
         private func closeInvite() {
+            hostCheck?.cancel()
+            hostCheck = nil
+            sshIssue = ""
             if invite?.token != nil { _ = MKSetInvitation("") }
             pendingKey = ""
             invite = nil
@@ -924,8 +983,33 @@ import SwiftUI
         }
 
         private func showInvite() {
+            guard hostCheck == nil, addressProblem == nil, !service.failed,
+                !editingAddress, service.countdown == 0, !service.awaitingSystemRestart else { return }
+            closeInvite()
+            let inputs = inviteInputs
+            hostCheck = Task {
+                let result = await Task.detached(priority: .userInitiated) {
+                    var bytes = [UInt8](repeating: 0, count: 50)
+                    let status = MKLocalHostFingerprint(&bytes, 50)
+                    return (status, String(decoding: bytes, as: UTF8.self))
+                }.value
+                guard !Task.isCancelled else { return }
+                hostCheck = nil
+                guard inputs == inviteInputs, addressProblem == nil, !service.failed,
+                    !editingAddress, service.countdown == 0, !service.awaitingSystemRestart else { return }
+                switch result.0 {
+                case 1:
+                    presentInvite(fingerprint: result.1)
+                case 0:
+                    sshIssue = "本机远程登录暂未响应。请在「系统设置 → 通用 → 共享」确认远程登录已开启，再返回归航。"
+                default:
+                    sshIssue = "无法读取本机的 ED25519 主机公钥。请稍后重新检查。如果持续失败，请检查远程登录的主机密钥配置。"
+                }
+            }
+        }
+
+        private func presentInvite(fingerprint: String) {
             do {
-                closeInvite()
                 let key = try Pairing.publicKey(controller: nil)
                 guard service.config == nil || key == service.config?.receiver else {
                     problem = "接收身份与已保存的配对不一致，请先核对原有配对。"
@@ -935,41 +1019,29 @@ import SwiftUI
                 let name = Host.current().localizedName ?? "Mac"
                 let token = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).base64EncodedString() }
                 let value = PairingInvite(name: String(name.prefix(38)), host: address, user: NSUserName(),
-                    route: route, managed: singleMac, receiver: key, fingerprint: Self.hostFingerprint(),
+                    route: route, managed: singleMac, receiver: key, fingerprint: fingerprint,
                     token: token, magicDNS: selectedNode?.dns)
                 guard PairingInvite.decode(try value.encode()) != nil else {
                     problem = "无法生成配对码，请检查账户短名称和地址，或使用手动配对。"
                     return
                 }
-                if value.fingerprint != nil {
-                    if service.config == nil {
-                        let temporary = ReceiverTrust(version: 1, ip: address, receiver: key,
-                            managed: singleMac, paused: false, peers: [])
-                        do { try Pairing.start(temporary, temporary: true) } catch {
-                            problem = "配对监听启动失败，请检查地址与 TCP 42462 端口。"
-                            return
-                        }
-                    }
-                    guard MKSetInvitation(token) == 1 else {
-                        problem = "接收端尚未就绪，请先恢复接收。"
+                if service.config == nil {
+                    let temporary = ReceiverTrust(version: 1, ip: address, receiver: key,
+                        managed: singleMac, paused: false, peers: [])
+                    do { try Pairing.start(temporary, temporary: true) } catch {
+                        problem = "配对监听启动失败，请检查地址与 TCP 42462 端口。"
                         return
                     }
+                }
+                guard MKSetInvitation(token) == 1 else {
+                    problem = "接收端尚未就绪，请先恢复接收。"
+                    return
                 }
                 invite = value
                 problem = ""
             } catch {
                 problem = "无法读取或保存接收身份，请解锁登录钥匙串后重试。\(error.localizedDescription)"
             }
-        }
-
-        /// 只读取主机公钥。指纹还需用户在两台设备上核对。
-        private static func hostFingerprint() -> String? {
-            guard let text = try? String(contentsOfFile: "/etc/ssh/ssh_host_ed25519_key.pub", encoding: .utf8)
-            else { return nil }
-            let parts = text.split(whereSeparator: \.isWhitespace)
-            guard parts.count >= 2, parts[0] == "ssh-ed25519", let bytes = Data(base64Encoded: String(parts[1]))
-            else { return nil }
-            return "SHA256:" + Data(SHA256.hash(data: bytes)).base64EncodedString().dropLast()
         }
 
         // MARK: - Card 3: 可信控制端列表与新增配对
@@ -979,7 +1051,7 @@ import SwiftUI
 
             return SurfaceCard(spacing: 14) {
                 HStack {
-                    Label(peers.isEmpty ? "连接你的 iPhone" : "可信控制端（\(peers.count) / 8）", systemImage: "iphone.and.laptop")
+                    Label(peers.isEmpty ? "连接你的 iPhone" : "可信控制端（\(peers.count) / 8）", systemImage: "laptopcomputer.and.iphone")
                         .font(.headline)
                     Spacer()
                     if service.config != nil {
@@ -1016,6 +1088,10 @@ import SwiftUI
 
                                 Spacer()
 
+                                Button("备注") {
+                                    newName = item.name
+                                    renaming = item
+                                }.controlSize(.small)
                                 CopyButton(text: item.key, compact: true)
 
                                 Button("撤销", role: .destructive) {
@@ -1072,35 +1148,35 @@ import SwiftUI
                         }
                         Button("拒绝", role: .destructive) { closeInvite() }
                     }.multilineTextAlignment(.center).frame(maxWidth: .infinity)
-                } else if let invite, let payload = try? invite.encode() {
-                    if let pin = invite.fingerprint {
-                        VStack(spacing: 12) {
-                            Text("用 iPhone 扫描配对").font(.title2.bold())
-                            Text("打开归航，点「扫码配对 Mac」").foregroundStyle(.secondary)
-                            QRCodeView(payload: payload, size: 224)
-                            Text(invite.name).font(.headline)
-                            Text("2 分钟内有效 · 请勿分享").font(.caption).foregroundStyle(.secondary)
-                            Button("刷新配对码") { showInvite() }.buttonStyle(.link)
-                        }.frame(maxWidth: .infinity).padding(.vertical, 6)
-                        DisclosureGroup("查看身份信息") {
-                            Text("\(invite.user) · \(invite.host)").textSelection(.enabled)
-                            Text(pin).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                            Text("接收公钥  \(shortKeyPreview(invite.receiver))").font(.caption)
-                        }
-                    } else {
-                        VStack(spacing: 12) {
-                            Image(systemName: "macwindow.badge.plus").font(.largeTitle).foregroundStyle(MKTheme.brand)
-                            Text("先开启 Mac 远程登录").font(.title2.bold())
-                            Text("打开「系统设置 → 通用 → 共享」，开启「远程登录」。返回后会自动显示二维码。")
-                                .foregroundStyle(.secondary)
-                            Button("打开共享设置") {
-                                if let url = URL(string: "x-apple.systempreferences:com.apple.Sharing-Settings.extension") {
-                                    NSWorkspace.shared.open(url)
-                                }
-                            }.mkGlassButtonStyle(prominent: true, tint: MKTheme.brand)
-                            Button("重新检查") { showInvite() }.buttonStyle(.link)
-                        }.multilineTextAlignment(.center).frame(maxWidth: .infinity).padding(.vertical, 18)
+                } else if hostCheck != nil {
+                    ProgressView("正在准备配对码…").frame(maxWidth: .infinity)
+                } else if let invite, let pin = invite.fingerprint, let payload = try? invite.encode() {
+                    VStack(spacing: 12) {
+                        Text("用 iPhone 扫描配对").font(.title2.bold())
+                        Text("打开归航，点「扫码配对 Mac」").foregroundStyle(.secondary)
+                        QRCodeView(payload: payload, size: 224)
+                        Text(invite.name).font(.headline)
+                        Text("2 分钟内有效 · 请勿分享").font(.caption).foregroundStyle(.secondary)
+                        Button("刷新配对码") { showInvite() }.buttonStyle(.link)
+                    }.frame(maxWidth: .infinity).padding(.vertical, 6)
+                    DisclosureGroup("查看身份信息") {
+                        Text("\(invite.user) · \(invite.host)").textSelection(.enabled)
+                        Text(pin).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                        Text("接收公钥  \(shortKeyPreview(invite.receiver))").font(.caption)
                     }
+                } else if !sshIssue.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "macwindow.badge.plus").font(.largeTitle).foregroundStyle(MKTheme.brand)
+                        Text("暂时无法生成配对码").font(.title2.bold())
+                        Text(sshIssue)
+                            .foregroundStyle(.secondary)
+                        Button("打开共享设置") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.Sharing-Settings.extension") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }.mkGlassButtonStyle(prominent: true, tint: MKTheme.brand)
+                        Button("重新检查") { showInvite() }.buttonStyle(.link)
+                    }.multilineTextAlignment(.center).frame(maxWidth: .infinity).padding(.vertical, 18)
                 } else {
                     Button(problem.isEmpty ? "显示配对码" : "重新生成配对码", systemImage: "qrcode") {
                         showInvite()
@@ -1126,7 +1202,7 @@ import SwiftUI
             .task(id: inviteInputs) {
                 // 等网卡选择和地址输入稳定。过期或被拒绝后不自动重开邀请。
                 do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
-                guard !Task.isCancelled, invite == nil, !checkingNode, addressProblem == nil,
+                guard !Task.isCancelled, invite == nil, sshIssue.isEmpty, !checkingNode, addressProblem == nil,
                     service.config == nil || service.online, !service.failed, !editingAddress,
                     service.countdown == 0, !service.awaitingSystemRestart, problem.isEmpty else { return }
                 showInvite()

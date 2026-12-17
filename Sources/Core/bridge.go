@@ -3,6 +3,7 @@ package main
 import "C"
 import (
 	"net"
+	"os"
 	"unsafe"
 )
 
@@ -144,4 +145,18 @@ func MKPairingStatus(managed C.int, host, peer, controller, token *C.char) C.int
 		return 0
 	}
 	return C.int(pairingAt(net.JoinHostPort(ip, receiverPort), C.GoString(peer), C.GoString(controller), C.GoString(token), managed == 1))
+}
+
+//export MKLocalHostFingerprint
+func MKLocalHostFingerprint(out *C.uchar, n C.int) C.int {
+	if out == nil || n != 50 {
+		return 2
+	}
+	pin, status := localHostFingerprint(func() ([]byte, error) {
+		return os.ReadFile("/etc/ssh/ssh_host_ed25519_key.pub")
+	}, wakeLocalSSH)
+	if status == 1 {
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(out)), 50), pin)
+	}
+	return C.int(status)
 }

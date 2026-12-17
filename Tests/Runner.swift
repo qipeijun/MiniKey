@@ -5,6 +5,7 @@ import Foundation
     var calls = [String]()
     var markers = [Data]()
     var grants = [PairingState]()
+    var listResults: [UUID: Verification] = [:]
     var resolved: String?
     var persistOK = true
     var screens = [Bool]()
@@ -12,6 +13,7 @@ import Foundation
     var countEvidence = false
     var restartResult = RestartResult.accepted
     var abortApproval = false
+    var restartFailure: AccessFailure?
     var journal: RecoveryJournal?
     var response: Outcome = .unlocked
     var authError: AccessFailure?
@@ -41,6 +43,10 @@ import Foundation
     func flow(_ d: Device) -> ConnectionCoordinator {
         let services = ConnectionServices(
             verify: { target in
+                if let result = self.listResults[target.id] {
+                    await self.step("list-" + target.name)
+                    return result
+                }
                 precondition(target.endpoint == d.endpoint || target.endpoint == self.resolved)
                 await self.step("verify")
                 return self.checks.removeFirst()
@@ -84,6 +90,7 @@ import Foundation
             restartApproval: { _ in
                 await self.step("approveRestart")
                 if self.abortApproval { throw AccessFailure.cancelled }
+                if let reason = self.restartFailure { throw reason }
                 return Data(repeating: 7, count: 32)
             },
             restart: { d, key, marker in
@@ -120,6 +127,8 @@ import Foundation
         migration()
         await presenceTests()
         await relocationTests()
+        await deviceListTests()
+        await restartFeedbackTests()
         await recoveryTests()
         await trustTests()
         print("PASS C bridge, profile validation, v1/v2 migration and corrupt input preservation")
@@ -829,5 +838,83 @@ extension Runner {
         }
         print("PASS 同一节点换址、重复扫码复用身份、暂停及换节点保护、指纹和授权失败保留原址")
         print("PASS 在线与授权分离，重启前和生物认证期间撤权均不下发")
+    }
+}
+
+extension Runner {
+    static func deviceListTests() async {
+        var first = mac
+        first.mode = .gateway
+        first.receiverKey = Data(repeating: 3, count: 32).base64EncodedString()
+        var second = first
+        second.id = UUID()
+        second.host = "192.168.1.21"
+        second.name = "other"
+        var third = first
+        third.id = UUID()
+        third.host = "192.168.1.22"
+        third.name = "offline"
+        let sim = Sim()
+        sim.listResults = [second.id: .verified, third.id: .unavailable]
+        let flow = sim.flow(first)
+        let devices = LibraryState(devices: [first, second, third], selected: first.id)
+        precondition(flow.replace(devices))
+        sim.suspendAt = "list-other"
+        let checking = Task { await flow.refreshDevices() }
+        await until { sim.pending != nil }
+        await flow.refreshDevices(force: true)
+        sim.resume()
+        await checking.value
+        precondition(sim.calls.sorted() == ["list-offline", "list-other"])
+        precondition(flow.library.current == first && !flow.canRestart)
+        let result = flow.lastCheck(second)!
+        precondition(result.evidence == .system && result.permission == .allowed)
+        precondition(!result.fresh(at: result.date.addingTimeInterval(30)))
+        precondition(flow.lastCheck(third)?.evidence == .down)
+        await flow.refreshDevices(force: true)
+        precondition(sim.calls.count == 2)
+        precondition(flow.selectDevice(second) && flow.library.current == second)
+        precondition(!flow.canRestart && flow.checkedAt == nil)
+        flow.refreshPresence(automatic: true)
+        await until { sim.pending != nil }
+        precondition(flow.selectDevice(first))
+        sim.resume()
+        await Task.yield()
+        precondition(!flow.canRestart && flow.checkedAt == nil && flow.library.current == first)
+        let stale = Task { await flow.refreshDevices(force: true) }
+        await until { sim.pending != nil }
+        var edited = devices
+        edited.devices[1].host = "192.168.1.23"
+        precondition(flow.replace(edited))
+        sim.resume()
+        await stale.value
+        precondition(flow.lastCheck(edited.devices[1]) == nil && flow.checkingDevices.isEmpty)
+        precondition(!flow.selectDevice(second))
+        precondition(!sim.calls.contains("restart") && !sim.calls.contains("auth"))
+        print("PASS 多设备独立状态、并发刷新去重、切换不继承权限、地址编辑后忽略旧回执")
+    }
+}
+
+extension Runner {
+    static func restartFeedbackTests() async {
+        var d = mac
+        d.mode = .gateway
+        d.receiverKey = Data(repeating: 5, count: 32).base64EncodedString()
+        for reason in [AccessFailure.missing, .unavailable, .denied, .invalid, .cancelled] {
+            let sim = Sim()
+            sim.boots = [.system]
+            sim.restartFailure = reason
+            let flow = sim.flow(d)
+            await sim.confirmOnline(flow)
+            flow.requestRestart(expected: d)
+            await until { !flow.busy }
+            precondition(flow.pending == nil && !sim.calls.contains("restart"))
+            precondition(flow.note.contains("未发送") && flow.note.contains(reason.restartReason))
+            flow.report("新的状态")
+            precondition(flow.restartError?.contains(reason.restartReason) == true)
+            flow.dismissRestartError()
+            precondition(flow.restartError == nil)
+        }
+        print("PASS 生物识别、钥匙串与配对异常分别提示，均明确未发送")
     }
 }

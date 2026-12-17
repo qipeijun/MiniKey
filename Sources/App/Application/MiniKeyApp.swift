@@ -74,6 +74,7 @@ import SwiftUI
         @ObservedObject var service: ReceiverService
         @Binding var destination: DesktopDestination
         @State private var createTrigger = UUID()
+        @Environment(\.scenePhase) private var phase
 
         private enum SidebarItem: Hashable {
             case device(UUID)
@@ -96,12 +97,8 @@ import SwiftUI
                     case .emptyControl:
                         destination = .control
                     case .device(let id):
-                        destination = .control
-                        if flow.library.current?.id != id, !flow.busy {
-                            var next = flow.library
-                            next.selected = id
-                            flow.replace(next)
-                        }
+                        if let d = flow.library.devices.first(where: { $0.id == id }),
+                            flow.selectDevice(d) { destination = .control }
                     }
                 }
             )
@@ -116,22 +113,9 @@ import SwiftUI
                                 .tag(SidebarItem.emptyControl)
                         } else {
                             ForEach(flow.library.devices) { item in
-                                HStack(spacing: 10) {
-                                    Image(systemName: "macmini.fill")
-                                        .foregroundStyle(
-                                            destination == .control && flow.library.current?.id == item.id
-                                                ? MKTheme.brand : .secondary)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(item.name)
-                                            .font(.callout.weight(.medium))
-                                            .lineLimit(1)
-                                        Text("\(RoutePlanner.select(item).title) · \(item.endpoint)")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                }
-                                .padding(.vertical, 2)
+                                DeviceRow(flow: flow, device: item,
+                                    selected: destination == .control && flow.library.current?.id == item.id)
+                                .padding(.vertical, 3)
                                 .tag(SidebarItem.device(item.id))
                             }
                         }
@@ -159,18 +143,34 @@ import SwiftUI
                     }
                 }
                 .listStyle(.sidebar)
-                .navigationSplitViewColumnWidth(min: 205, ideal: 225, max: 260)
+                .navigationSplitViewColumnWidth(min: 215, ideal: 250, max: 320)
+                .task(id: listScope) {
+                    guard phase == .active, !flow.library.devices.isEmpty else { return }
+                    await flow.monitorDeviceList(includeSelected: destination == .receiver)
+                }
                 .safeAreaInset(edge: .bottom) {
-                    Button {
-                        destination = .control
-                        createTrigger = UUID()
-                    } label: {
-                        Label("添加受控 Mac", systemImage: "plus")
-                            .frame(maxWidth: .infinity)
+                    HStack {
+                        if !flow.library.devices.isEmpty {
+                            Button {
+                                Task { await flow.refreshAllVisible() }
+                            } label: {
+                                if flow.checkingDevices.isEmpty { Image(systemName: "arrow.clockwise") }
+                                else { ProgressView().controlSize(.small) }
+                            }
+                            .help("刷新全部设备")
+                            .disabled(flow.busy || !flow.checkingDevices.isEmpty)
+                        }
+                        Button {
+                            destination = .control
+                            createTrigger = UUID()
+                        } label: {
+                            Label("添加受控 Mac", systemImage: "plus")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .mkGlassButtonStyle()
+                        .controlSize(.regular)
+                        .disabled(flow.busy)
                     }
-                    .mkGlassButtonStyle()
-                    .controlSize(.regular)
-                    .disabled(flow.busy)
                     .padding(12)
                 }
             } detail: {
@@ -188,6 +188,11 @@ import SwiftUI
                 }
                 .navigationTitle(detailTitle)
             }
+        }
+
+        private var listScope: String {
+            [String(phase == .active), String(destination == .receiver),
+                flow.library.current?.id.uuidString ?? "", String(flow.library.devices.count)].joined(separator: "|")
         }
 
         private var detailTitle: String {

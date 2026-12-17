@@ -363,3 +363,30 @@ extension ReceiverTrust {
         return updated.valid ? updated : nil
     }
 }
+
+/// 设备列表的最近一次只读结果。不可用于允许重启。
+struct DeviceCheck: Sendable {
+    let device: Device
+    let evidence: BootEvidence
+    let permission: PairingState
+    let date: Date
+
+    func fresh(at now: Date) -> Bool {
+        (0..<30).contains(now.timeIntervalSince(date))
+    }
+
+    var title: String {
+        switch evidence {
+        case .system:
+            switch permission {
+            case .allowed: return "在线 · 已授权"
+            case .denied: return "在线 · 未授权"
+            default: return "在线 · 授权待核实"
+            }
+        case .locked: return "等待解锁"
+        case .unknown: return device.hasReceiver ? "主机可达 · 接收未确认" : "主机可达"
+        case .changed, .receiverChanged: return "身份异常"
+        case .down: return "离线或不可达"
+        }
+    }
+}

@@ -73,11 +73,16 @@ extension Device {
     func restartKey(_ d: Device) async throws -> Data {
         let context = LAContext()
         active = context
-        let data = try await Pairing.approve(d, context: context)
-        for _ in 0..<15 {
+        try await Pairing.approve(d, context: context)
+        // Face ID 完成回调可能早于应用恢复前台。沿用同一认证上下文，后台或已取消时禁止读密钥。
+        for _ in 0..<40 {
+            guard active === context else { throw AccessFailure.cancelled }
             if inForeground { break }
             try await Task.sleep(for: .milliseconds(100))
         }
+        try Task.checkCancellation()
+        guard inForeground, active === context else { throw AccessFailure.cancelled }
+        let data = try Pairing.restartKey(d, context: context)
         guard inForeground, active === context else { throw AccessFailure.cancelled }
         return data
     }
