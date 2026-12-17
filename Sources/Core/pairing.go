@@ -17,7 +17,10 @@ type invitation struct {
 }
 
 func (r *receiver) pairingReply(user string, trusted map[string]bool) string {
-	data, ok := strings.CutPrefix(user, bootUser(r.managed)+"/pair/")
+	data, ok := strings.CutPrefix(user, bootUser(true)+"/pair/")
+	if !ok {
+		data, ok = strings.CutPrefix(user, bootUser(false)+"/pair/")
+	}
 	if !ok || (len(data) != 44 && len(data) != 88) || !validMarker(data[:44]) {
 		return ""
 	}

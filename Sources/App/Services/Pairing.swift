@@ -181,10 +181,20 @@ import SwiftUI
     import ServiceManagement
 
     extension TailNode {
+        /// 兼容 App Store / Standalone 图形版和 Homebrew tailscaled 命令行安装路径。
+        private static let cliCandidates = [
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+            "/opt/homebrew/bin/tailscale",
+            "/usr/local/bin/tailscale",
+            "/usr/bin/tailscale",
+        ]
+
         static func current() async -> TailNode? {
             await Task.detached(priority: .utility) {
+                guard let path = cliCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+                else { return nil }
                 let tool = Process()
-                tool.executableURL = URL(fileURLWithPath: "/Applications/Tailscale.app/Contents/MacOS/Tailscale")
+                tool.executableURL = URL(fileURLWithPath: path)
                 tool.arguments = ["status", "--json", "--peers=false"]
                 let pipe = Pipe()
                 tool.standardOutput = pipe
@@ -226,6 +236,8 @@ import SwiftUI
         @Published private(set) var failed = false
         @Published private(set) var online = false
         @Published private(set) var warning = ""
+        /// 标识是否已具备通过 System Events 发起重启的自动化权限。
+        @Published private(set) var automationAuthorized = true
         private var worker: Task<Void, Never>?
         private var panel: NSPanel?
         private var generation = UUID()
@@ -268,18 +280,17 @@ import SwiftUI
         }
         func changeAddress(_ ip: String, path: ReceiverPath, node: TailNode?, managed: Bool, prepared: Bool) -> Bool {
             guard var trust = config, !failed, !awaitingSystemRestart, countdown == 0,
-                path.matches(ip, interfaces: LocalNetworkInterfaces.activePrivateIPv4(), node: node),
-                !managed || trust.managed || prepared else {
-                warning = "请检查所选网络与单机恢复条件，稍后再试。"
+                path.matches(ip, interfaces: LocalNetworkInterfaces.activePrivateIPv4(), node: node) else {
+                warning = "请检查当前网络连接后重试。"
                 return false
             }
-            let previouslyCheckOnly = trust.checkOnly
             trust.managed = managed
             trust.ip = ip
             trust.preferredRoute = path.route
             trust.tailNodeID = path == .direct && node?.ip == ip ? node?.id : nil
-            if previouslyCheckOnly && !trust.checkOnly && !event("get name") {
-                warning = "请在系统设置的隐私与安全性中允许归航控制系统事件。"
+            automationAuthorized = event("get name")
+            if !automationAuthorized {
+                warning = "请先在「系统设置 → 隐私与安全性 → 自动化」中允许归航控制系统事件。"
                 return false
             }
             guard MKStopForUpdate() == 1 else {
@@ -289,6 +300,21 @@ import SwiftUI
             warning = ""
             save(trust)
             return !failed && config == trust
+        }
+
+        /// 检查或触发系统自动化授权；被拒时可一键跳转到系统设置对应面板。
+        @discardableResult
+        func checkAutomationPermission(openSettingsIfDenied: Bool = false) -> Bool {
+            let ok = event("get name")
+            automationAuthorized = ok
+            if ok {
+                if warning.contains("系统事件") || warning.contains("自动化") { warning = "" }
+            } else if openSettingsIfDenied,
+                let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation")
+            {
+                NSWorkspace.shared.open(url)
+            }
+            return ok
         }
 
         func enroll(_ proposed: ReceiverTrust) {
@@ -304,8 +330,9 @@ import SwiftUI
             } else if proposed.peers.count != 1 {
                 return
             }
-            guard proposed.checkOnly || event("get name") else {
-                warning = "请在系统设置的隐私与安全性中允许归航控制系统事件。"
+            automationAuthorized = event("get name")
+            guard automationAuthorized else {
+                warning = "请在弹出的系统窗口中允许归航控制「系统事件」，或在系统设置 → 隐私与安全性 → 自动化中勾选。"
                 return
             }
             guard countdown == 0, !awaitingSystemRestart, MKStopForUpdate() == 1 else {
@@ -318,6 +345,7 @@ import SwiftUI
                     warning = "登录启动未启用。请将归航放在「应用程序」，检查系统登录项。"
                 }
             }
+            DesktopApps.recordCurrentBootIfNeeded()
             save(proposed)
         }
         /// 备注只在本机显示，修改时不重启监听、不改变授权。
@@ -377,7 +405,7 @@ import SwiftUI
                             let currentNode = path == .direct ? await TailNode.current() : nil
                             guard generation == stamp, !Task.isCancelled else { return }
                             guard path.matches(trust.ip, interfaces: LocalNetworkInterfaces.activePrivateIPv4(), node: currentNode),
-                                trust.tailNodeID == nil || currentNode?.id == trust.tailNodeID else {
+                                currentNode == nil || trust.tailNodeID == nil || currentNode?.id == trust.tailNodeID else {
                                 status = "原网卡或节点无法确认，请更新地址并重新扫码"
                                 try? await Task.sleep(for: .seconds(5))
                                 continue
@@ -386,7 +414,8 @@ import SwiftUI
                                 try Pairing.start(trust)
                                 online = true
                                 tick = 0
-                                status = "正在接收 · " + trust.ip
+                                automationAuthorized = event("get name")
+                                status = automationAuthorized ? ("正在接收 · " + trust.ip) : "已在线，但缺少重启权限（请点击上方授权）"
                             } catch AccessFailure.invalid {
                                 failed = true
                                 status = "本机接收密钥已变化，请清除后重新配对。"
@@ -603,7 +632,7 @@ import SwiftUI
         @State private var invite: PairingInvite?
         @State private var path: ReceiverPath = .lan
         private var route: Route { path.route }
-        private var checkOnly: Bool { path == .direct && !singleMac }
+        private var checkOnly: Bool { false }
         @State private var node: TailNode?
         @State private var editingAddress = false
         @State private var confirmAddress = false
@@ -676,6 +705,7 @@ import SwiftUI
                 NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
             ) { _ in
                 autoLogin = SMAppService.mainApp.status == .enabled
+                if !service.automationAuthorized { _ = service.checkAutomationPermission() }
                 if !sshIssue.isEmpty, showAddForm, !editingAddress { showInvite() }
             }
             .onChange(of: service.config) { previous, newConfig in
@@ -731,9 +761,7 @@ import SwiftUI
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("即将改为 " + address + (checkOnly
-                    ? "。直连仅检查与解锁，请用原手机重新扫码。"
-                    : "。此设置对全部可信设备生效，允许请求正常重启。请用原手机重新扫码。"))
+                Text("即将改为 " + address + "，请用手机重新扫码同步地址。")
             }
             .alert(
                 "长期信任这台控制端？",
@@ -751,9 +779,8 @@ import SwiftUI
                 }
                 Button("取消", role: .cancel) {}
             } message: { proposed in
-                Text(
-                    (checkOnly ? "请核对控制端公钥。当前不会开启远程重启。\n" : "请核对控制端公钥。信任后，该设备可在本机登录期间请求正常重启，直至撤销。\n")
-                        + (proposed.peers.last?.key ?? ""))
+                Text("请核对手机上的控制端公钥。允许后，这台手机可以直接远程重启这台 Mac，随时可撤销。\n"
+                    + (proposed.peers.last?.key ?? ""))
             }
             .alert(
                 "撤销配对并取消待执行请求？",
@@ -844,9 +871,6 @@ import SwiftUI
                         Text("\(grant.ip)（TCP 42462）")
                             .font(.system(.caption, design: .monospaced))
                         Spacer()
-                        if savedPath == .direct && !grant.managed {
-                            Text("仅检查与解锁").font(.caption2)
-                        }
                         if grant.tailNodeID != nil { Image(systemName: "arrow.triangle.2.circlepath").help("跟随 Tailscale 节点") }
                         Button(editingAddress ? "取消修改" : "更新地址") {
                             closeInvite()
@@ -876,6 +900,24 @@ import SwiftUI
                     Label(service.warning, systemImage: "exclamationmark.triangle.fill")
                         .font(.callout)
                         .foregroundStyle(.orange)
+                }
+
+                if !service.automationAuthorized && !service.failed {
+                    HStack(spacing: 8) {
+                        Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
+                        Text("尚未获得「系统事件」重启权限，收到手机请求后将无法执行重启。")
+                            .font(.caption)
+                        Spacer()
+                        Button("立即授权") {
+                            service.checkAutomationPermission(openSettingsIfDenied: true)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.mini)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
 
                 if service.config != nil && !autoLogin && !service.failed {
@@ -912,8 +954,8 @@ import SwiftUI
             return ip.trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        private var singleMac: Bool { editingAddress ? managed : (service.config?.managed ?? managed) }
-        private var needsSetup: Bool { singleMac && service.config?.managed != true }
+        private var singleMac: Bool { path == .direct }
+        private var needsSetup: Bool { false }
 
         private var selectedNode: TailNode? {
             path == .direct && node?.ip == address ? node : nil
@@ -954,28 +996,22 @@ import SwiftUI
 
         private var routeHelp: String {
             switch path {
-            case .direct where !singleMac:
-                return "两端连接同一 Tailscale 网络后扫码。配对后可在手机上测试连接，Mac 不会重启。"
             case .direct:
                 return selectedNode?.dns != nil
-                    ? "已识别本机节点，可通过 MagicDNS 找回新地址。"
-                    : "未确认 MagicDNS，地址变化后请重新扫码。"
-            case .subnet: return "需要另一台已配置 Tailscale 子网路由的常在线设备，使用这台 Mac 的局域网地址。"
-            case .lan: return "请将 iPhone 与这台 Mac 接入同一局域网。"
+                    ? "手机和 Mac 登录同一 Tailscale 即可直连，支持自动找回新地址。"
+                    : "手机和 Mac 登录同一 Tailscale 即可直连。"
+            case .subnet: return "通过家里或公司另一台 Tailscale 子网路由访问本机局域网地址。"
+            case .lan: return "手机与这台 Mac 连在同一个 Wi-Fi / 局域网时使用。"
             }
         }
 
         private var listenerSetupCard: some View {
             SurfaceCard(spacing: 12) {
-                Label(editingAddress ? "更新地址 · 保留原配对" : "手机怎么连接这台 Mac？", systemImage: "network")
+                Label(editingAddress ? "切换网络地址" : "选择连接方式", systemImage: "network")
                     .font(.headline)
                 Picker("连接方式", selection: $path) {
                     ForEach(ReceiverPath.allCases, id: \.self) { item in Text(item.rawValue).tag(item) }
                 }.pickerStyle(.segmented)
-                if service.config == nil || (editingAddress && service.config?.managed == false) {
-                    Toggle("单机恢复 · 已部署外部认证重启", isOn: $managed)
-                        .font(.callout)
-                }
                 Text(routeHelp).font(.callout).foregroundStyle(.secondary)
                 HStack {
                     let entry = detectedIPs.first { $0.ip == address }
@@ -996,10 +1032,11 @@ import SwiftUI
                         }
                     }
                 }
-                if needsSetup { LocalSetup(ip: $ip, prepared: $prepared) }
                 if editingAddress {
                     if let issue = addressProblem { Text(issue).foregroundStyle(.orange) }
-                    Button("更新地址并保留配对") { confirmAddress = true }
+                    Button("保存地址") { confirmAddress = true }
+                        .buttonStyle(.borderedProminent)
+                        .tint(MKTheme.brand)
                         .disabled(addressProblem != nil || checkingNode)
                 }
             }
@@ -1082,6 +1119,8 @@ import SwiftUI
                     problem = "接收身份与已保存的配对不一致，请先核对原有配对。"
                     return
                 }
+                // 确保首次配对生成的配置里 managed 与当前路径一致。
+                managed = singleMac
                 local = key
                 let name = Host.current().localizedName ?? "Mac"
                 let token = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).base64EncodedString() }
@@ -1198,7 +1237,7 @@ import SwiftUI
                             .font(.largeTitle.monospaced().bold()).tracking(3)
                             .padding(.horizontal, 24).padding(.vertical, 12)
                             .background(MKTheme.subtleFill, in: RoundedRectangle(cornerRadius: 14))
-                        Text(checkOnly ? "请核对手机上的配对码。当前不会开启远程重启。" : "请确认手机上显示相同的配对码。允许后，这台手机可以请求正常重启，直到你撤销配对。")
+                        Text("请确认手机上显示相同的配对码。允许后，这台手机可以直接远程重启这台 Mac，随时可在列表中撤销。")
                             .foregroundStyle(.secondary).frame(maxWidth: 340)
                         if (service.config?.peers.count ?? 0) >= 8 {
                             Text("已配对 8 台设备，请先撤销不再使用的设备。").foregroundStyle(.orange)

@@ -84,7 +84,7 @@ func TestNoChannelsOrPayload(t *testing.T) {
 	}
 }
 
-func TestPreparedReceiverRequiresMatchingMode(t *testing.T) {
+func TestReceiverAcceptsCrossModeActions(t *testing.T) {
 	for _, managed := range []bool{true, false} {
 		pk, _, server := fixtureKey(t)
 		_, seed, client := fixtureKey(t)
@@ -95,11 +95,8 @@ func TestPreparedReceiverRequiresMatchingMode(t *testing.T) {
 		r := listenOnce(l, server, []ssh.PublicKey{client.PublicKey()}, managed, pk)
 		defer r.stop()
 		addr := l.Addr().String()
-		if contactAddress(addr, pk, seed, !managed, pk) != requestDenied || r.state() != 1 {
-			t.Fatal("cross-mode action was not denied")
-		}
-		if contactAddress(addr, pk, seed, managed, pk) != receiverReady || r.state() != 2 {
-			t.Fatal("correct mode not delivered")
+		if contactAddress(addr, pk, seed, !managed, pk) != receiverReady || r.state() != 2 {
+			t.Fatal("cross-mode paired action should be accepted")
 		}
 		r.stop()
 	}
@@ -128,7 +125,8 @@ func TestBootProof(t *testing.T) {
 			t.Fatal("untrusted sender")
 		}
 		raw := bootMarkerAt(address, pk, managed)
-		if base64.StdEncoding.EncodeToString(raw) != other || bootMarkerAt(address, pk, !managed) != nil || r.state() != 1 {
+		cross := bootMarkerAt(address, pk, !managed)
+		if base64.StdEncoding.EncodeToString(raw) != other || base64.StdEncoding.EncodeToString(cross) != other || r.state() != 1 {
 			t.Fatal("boot marker was not verified or check consumed a restart")
 		}
 		r.stop()
@@ -202,7 +200,8 @@ func TestStopForUpdate(t *testing.T) {
 func TestDirectRestartGuard(t *testing.T) {
 	direct := &net.TCPAddr{IP: net.ParseIP("100.70.1.2")}
 	lan := &net.TCPAddr{IP: net.ParseIP("192.168.1.4")}
-	if allowsRestart(direct, false) || !allowsRestart(direct, true) || !allowsRestart(lan, false) {
-		t.Fatal("直连未配置单机恢复时只能配对和检查")
+	pub := &net.TCPAddr{IP: net.ParseIP("8.8.8.8")}
+	if !allowsRestart(direct, false) || !allowsRestart(direct, true) || !allowsRestart(lan, false) || allowsRestart(pub, true) {
+		t.Fatal("应允许局域网和 Tailscale 私网重启，同时始终拒绝公网地址")
 	}
 }

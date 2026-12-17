@@ -64,10 +64,10 @@ type receiver struct {
 	testReceived            bool
 }
 
-// 未部署单机恢复时，Tailscale 直连仅允许配对和只读检查，旧控制端也不能触发重启。
-func allowsRestart(addr net.Addr, managed bool) bool {
+// 允许来自本机回环、局域网或 Tailscale 私网的已配对设备请求重启，始终拒绝公网地址。
+func allowsRestart(addr net.Addr, _ bool) bool {
 	ip, ok := addr.(*net.TCPAddr)
-	return ok && (managed || ip.IP.IsLoopback() || internalAddress(ip.IP.String(), false))
+	return ok && (ip.IP.IsLoopback() || internalAddress(ip.IP.String(), true))
 }
 
 func listenOnce(l net.Listener, signer ssh.Signer, peers []ssh.PublicKey, managed bool, marker string) *receiver {
@@ -86,7 +86,7 @@ func listenOnce(l net.Listener, signer ssh.Signer, peers []ssh.PublicKey, manage
 	cfg.AddHostKey(signer)
 	r := &receiver{managed: managed, listener: l, cfg: cfg, marker: marker}
 	cfg.BannerCallback = func(conn ssh.ConnMetadata) string {
-		if marker != "" && conn.User() == bootUser(managed) {
+		if marker != "" && (conn.User() == bootUser(true) || conn.User() == bootUser(false)) {
 			return "MiniKey-6 " + marker
 		}
 		return r.pairingReply(conn.User(), trusted)
@@ -142,8 +142,8 @@ func (r *receiver) handle(c net.Conn) {
 		r.mu.Lock()
 		valid := !r.closed && !r.queued && req.WantReply &&
 			len(r.marker) == 44 && string(req.Payload) == r.marker
-		test := valid && req.Type == testActionFor(r.managed)
-		restart := valid && req.Type == actionFor(r.managed) && allowsRestart(r.listener.Addr(), r.managed)
+		test := valid && (req.Type == testActionFor(true) || req.Type == testActionFor(false))
+		restart := valid && (req.Type == restartAction || req.Type == managedAction) && allowsRestart(r.listener.Addr(), r.managed)
 		if test {
 			r.testReceived = true
 		}
@@ -153,9 +153,9 @@ func (r *receiver) handle(c net.Conn) {
 			_ = r.listener.Close()
 		}
 		r.mu.Unlock()
-		// 仅在已配对的加密测试连接中提供恢复地址，匿名状态检查和重启不携带地址。
+		// 在已配对的加密测试连接中顺带提供本机局域网地址，方便同一 Wi-Fi 自动回退恢复。
 		var reply []byte
-		if test && r.managed {
+		if test {
 			reply = recoveryAddresses()
 		}
 		_ = req.Reply(test || restart, reply)
@@ -349,7 +349,7 @@ func requestReply(addr, server string, seed []byte, action, marker string, reply
 	if !ok {
 		return requestDenied
 	}
-	if len(data) > 0 && len(data) < len(reply) && action == testActionFor(true) {
+	if len(data) > 0 && len(data) < len(reply) && (action == testActionFor(true) || action == testActionFor(false)) {
 		copy(reply, data)
 	}
 	return receiverReady

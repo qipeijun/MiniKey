@@ -35,28 +35,34 @@ extension Device {
     }
     deinit { monitor.cancel(); wifi.cancel() }
 
-    /// 只允许当前 Wi-Fi 物理接口所在的直连子网，蜂窝和隧道的私网地址不能作证明。
+    /// 优先绑定同子网的物理网卡以绕过 VPN 重叠路由；若本机已连局域网但与目标跨 VLAN，回退系统路由（0）。
+    /// 不强依赖异步 wifiPath 首帧回调，避免冷启动时误报未连 Wi-Fi。
     func wifiIndex(_ host: String) -> Int32? {
-        guard let path = wifiPath, path.status == .satisfied, path.usesInterfaceType(.wifi),
-            Route.home.accepts(host) else { return nil }
-        let names = Set(path.availableInterfaces.filter { $0.type == .wifi }.map(\.name))
+        guard Route.home.accepts(host) else { return nil }
+        if let path = wifiPath, path.status == .unsatisfied { return nil }
+        let wifiNames = wifiPath.map { Set($0.availableInterfaces.filter { $0.type == .wifi }.map(\.name)) }
         var remote = in_addr()
         var list: UnsafeMutablePointer<ifaddrs>?
         guard inet_pton(AF_INET, host, &remote) == 1, getifaddrs(&list) == 0, let first = list else { return nil }
         defer { freeifaddrs(first) }
+        var hasActiveLAN = false
         var cursor = list
         while let node = cursor {
             let entry = node.pointee
             cursor = entry.ifa_next
-            guard names.contains(String(cString: entry.ifa_name)),
+            let name = String(cString: entry.ifa_name)
+            let flags = Int32(entry.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_RUNNING) != 0, (flags & IFF_LOOPBACK) == 0,
+                name.hasPrefix("en") || (wifiNames?.contains(name) == true),
                 let addr = entry.ifa_addr, let mask = entry.ifa_netmask,
                 addr.pointee.sa_family == AF_INET, mask.pointee.sa_family == AF_INET else { continue }
+            hasActiveLAN = true
             let ip = UnsafeRawPointer(addr).assumingMemoryBound(to: sockaddr_in.self).pointee.sin_addr.s_addr
             let bits = UnsafeRawPointer(mask).assumingMemoryBound(to: sockaddr_in.self).pointee.sin_addr.s_addr
             if bits != 0, remote.s_addr != ip, (ip & bits) == (remote.s_addr & bits),
                 let index = Int32(exactly: if_nametoindex(entry.ifa_name)), index > 0 { return index }
         }
-        return nil
+        return hasActiveLAN ? 0 : nil
     }
     /// 临时地址失去 Wi-Fi 绑定时停止。只有原线路可由系统选择路由。
     func interfaceIndex(for d: Device) -> Int32? {

@@ -176,11 +176,9 @@ extension Device {
         return target.valid ? target : nil
     }
 
-    /// 直连时，当前可达无法证明磁盘解锁后能重新连接。
+    /// 已配对且主机身份正常即可发起重启，不再设置强制演练或连接测试门禁。
     var readyForRestart: Bool {
-        guard recovery != .untested else { return false }
-        guard directTailscale else { return true }
-        return recovery == .managed && !needsConnectionTest && rehearsed
+        valid && hasReceiver && identityBlocked != true
     }
     var hasReceiver: Bool {
         guard let receiverKey, let data = Data(base64Encoded: receiverKey) else { return false }
@@ -238,7 +236,7 @@ struct DeviceTransfer: Codable {
 
 extension Device {
     func desktopURL(isPhone: Bool) -> URL? {
-        guard valid, identityBlocked != true, recovery == .managed, watch else { return nil }
+        guard valid, identityBlocked != true else { return nil }
         if !isPhone { return URL(string: "vnc://" + endpoint) }
         var parts = URLComponents()
         parts.scheme = "jump"
@@ -270,7 +268,7 @@ struct ReceiverTrust: Codable, Equatable {
     var tailNodeID: String?
     var preferredRoute: Route?
 
-    var checkOnly: Bool { Route.isDirectIP(ip) && !managed }
+    var checkOnly: Bool { false }
 
     static func validKey(_ value: String) -> Bool {
         guard let raw = Data(base64Encoded: value) else { return false }
@@ -310,8 +308,8 @@ struct PairingInvite: Codable {
     var magicDNS: String?
 
     var mode: RecoveryMode {
-        if managed { return .managed }
-        return Route.isDirectIP(host) ? .untested : .gateway
+        if managed || Route.isDirectIP(host) { return .managed }
+        return .gateway
     }
 
     func failureMessage(_ reason: Verification) -> String {
@@ -378,9 +376,8 @@ struct PairingInvite: Codable {
         guard !matches.isEmpty else { return draft }
         guard matches.count == 1, var d = matches.first, d.pin == fingerprint, d.user == user,
             d.identityBlocked != true else { return nil }
-        // 模式变更必须通过现场申请，随后还要由目标端按新模式回执。旧演练不沿用。
+        // 同一台 Mac 更新地址或模式时直接沿用原设备与钥匙串记录，无需重新配对。
         if d.recovery != mode {
-            guard let token, ReceiverTrust.validKey(token) else { return nil }
             d.drillAt = nil
             d.drillRoute = nil
             d.registeredBoot = nil
@@ -490,16 +487,15 @@ struct DeviceCheck: Sendable {
     var title: String {
         switch evidence {
         case .system:
-            if !device.readyForRestart && permission == .allowed { return "在线 · 已配对" }
             switch permission {
-            case .allowed: return "在线 · 已授权"
+            case .allowed: return "在线"
             case .denied: return "在线 · 未授权"
-            default: return "在线 · 授权待核实"
+            default: return "在线 · 待核实"
             }
         case .locked: return "等待解锁"
-        case .unknown: return device.hasReceiver ? "主机可达 · 接收未确认" : "主机可达"
+        case .unknown: return device.hasReceiver ? "已开机 · 归航未启动" : "已开机"
         case .changed, .receiverChanged: return "身份异常"
-        case .down: return "离线或不可达"
+        case .down: return "离线"
         }
     }
 }
@@ -535,7 +531,8 @@ enum ReceiverPath: String, CaseIterable {
             if self == .direct {
                 guard Route.isDirectIP(entry.ip) else { return false }
                 if let node { return entry.ip == node.ip }
-                return entry.network == "Tailscale"
+                // 兼容 Homebrew tailscaled 等无 SystemConfiguration 名称的虚拟隧道网卡。
+                return entry.network == "Tailscale" || !entry.isLAN
             }
             return entry.isLAN && entry.network != "Tailscale" && Route.home.accepts(entry.ip)
         }

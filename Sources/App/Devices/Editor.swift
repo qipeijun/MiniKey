@@ -304,7 +304,7 @@ private extension Device {
                     Text(value.name + " · " + value.connectionTitle).foregroundStyle(.secondary)
                 }
                 if paired {
-                    Text("已收到 Mac 的配对确认。返回设备页，点「测试连接 · 不重启」检查双向通信。")
+                    Text("配对完成！返回首页即可直接一键重启 Mac 或解锁磁盘。")
                     PrimaryActionButton(title: "完成", systemImage: "checkmark") { dismiss() }
                 } else if submitting {
                     if showingCode, let token = value.token {
@@ -564,31 +564,6 @@ private extension Device {
 
     private var pairingSection: some View {
         Section {
-            Picker("恢复方式", selection: Binding(get: { draft.recovery }, set: { draft.mode = $0 })) {
-                ForEach(RecoveryMode.allCases, id: \.self) { m in Text(m.title).tag(m) }
-            }
-
-            if draft.recovery == .gateway && Route.isDirectIP(draft.trimmed.host) {
-                Text("直连时请选择「仅检查与解锁」。如已在 Mac 完成单机恢复设置，请重新扫码。")
-                    .foregroundStyle(.orange)
-            }
-            Text(draft.recovery.guidance)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            if draft.recovery != .untested {
-                if draft.recovery == .managed {
-                    if !draft.watch {
-                        Label("单机演练需要开启「检查屏幕共享是否启动」。", systemImage: "exclamationmark.triangle")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                    Link(
-                        "了解 Password Utility 的支持条件",
-                        destination: URL(
-                            string: "https://twocanoes.com/knowledge-base/password-utility-admin-guide/")!)
-                }
-
                 // 步骤 A：导出控制端公钥
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
@@ -709,13 +684,10 @@ private extension Device {
                     }
                 }
                 .padding(.vertical, 4)
-            }
         } header: {
             Text("远程重启 · 长期配对（可选）")
         } footer: {
-            if draft.recovery != .untested {
-                Text("双方各核对一次公钥并在目标 Mac 点「配对并长期允许」，日后只需在本机用生物识别确认重启。")
-            }
+            Text("优先推荐直接扫码配对；手动配对时只需在 Mac「接收重启」的手动配对区粘贴手机公钥并确认。")
         }
     }
 

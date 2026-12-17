@@ -133,10 +133,10 @@ func TestLocalProtocol(t *testing.T) {
 
 func TestExactMessageAndNoSecondReply(t *testing.T) {
 	a := attempt{verified: true}
-	if _, e := a.reply("", "", []string{"Password:"}, []bool{false}, "demo-only"); e != nil {
+	if _, e := a.reply("", "", []string{"Password for mini:"}, []bool{false}, "demo-only"); e != nil {
 		t.Fatal(e)
 	}
-	a.notice("\r\nSystem successfully unlocked.\r\n")
+	a.notice("\r\nSystem successfully unlocked. Booting macOS...\r\n")
 	if !a.accepted {
 		t.Error("expected explicit confirmation")
 	}

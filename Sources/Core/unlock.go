@@ -67,8 +67,8 @@ func (a *attempt) notice(s string) {
 		}
 		return
 	}
-	switch strings.Join(strings.Fields(s), " ") {
-	case "System successfully unlocked.", "System successfully unlocked. You may now use SSH to authenticate normally.":
+	norm := strings.ToLower(strings.Join(strings.Fields(s), " "))
+	if strings.HasPrefix(norm, "system successfully unlocked.") {
 		a.accepted = true
 	}
 }
@@ -85,7 +85,8 @@ func (a *attempt) reply(name, instruction string, q []string, echo []bool, pw st
 	// 上次状态检查后可能已在现场解锁。必须在本次会话中再次看到完整的锁盘提示。
 	a.notice(name)
 	a.notice(instruction)
-	if !a.verified || (a.requireLocked && !a.locked) || len(q) != 1 || len(echo) != 1 || echo[0] || strings.TrimSpace(q[0]) != "Password:" {
+	prompt := strings.ToLower(strings.TrimSpace(q[0]))
+	if !a.verified || (a.requireLocked && !a.locked) || len(q) != 1 || len(echo) != 1 || echo[0] || !strings.HasSuffix(prompt, "password:") {
 		a.unexpected = true
 		return nil, errors.New("unexpected challenge")
 	}

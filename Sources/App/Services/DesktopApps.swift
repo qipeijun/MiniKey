@@ -97,17 +97,31 @@
                 return name + " 已请求启动"
             } catch { return name + " 未能打开" }
         }
-        static func restore() async {
-            guard SMAppService.mainApp.status == .enabled, let boot = bootID(),
-                let previous = defaults.string(forKey: stamp), previous != boot
+        /// 登录启动已开启但尚未记录基线 bootID 时补齐，确保下次重启能自动拉起桌面应用。
+        static func recordCurrentBootIfNeeded() {
+            guard SMAppService.mainApp.status == .enabled,
+                defaults.string(forKey: stamp) == nil,
+                let boot = bootID()
             else { return }
+            defaults.set(boot, forKey: stamp)
+        }
+
+        static func restore() async {
+            guard SMAppService.mainApp.status == .enabled, let boot = bootID() else { return }
+            guard let previous = defaults.string(forKey: stamp) else {
+                defaults.set(boot, forKey: stamp)
+                return
+            }
+            guard previous != boot else { return }
             defaults.set(boot, forKey: stamp)
             var lines = [String]()
             for slot in Slot.allCases {
                 guard SMAppService.mainApp.status == .enabled, !Task.isCancelled else { return }
                 if let app = choice(slot) { lines.append(await launch(app)) }
             }
-            defaults.set(Date.now.formatted() + " " + lines.joined(separator: " · "), forKey: report)
+            if !lines.isEmpty {
+                defaults.set(Date.now.formatted() + " " + lines.joined(separator: " · "), forKey: report)
+            }
         }
     }
 

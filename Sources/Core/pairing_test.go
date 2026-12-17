@@ -32,9 +32,12 @@ func TestPairingInvitation(t *testing.T) {
 	if !setInvitation(token) {
 		t.Fatal("open")
 	}
-	if pairingAt(addr, other, key, token, true) != 4 || pairingAt(addr, peer, key, token, false) != 0 ||
+	if pairingAt(addr, other, key, token, true) != 4 ||
 		pairingAt(addr, peer, key, other, true) != 2 || pendingController() != "" {
-		t.Fatal("wrong identity, mode or invitation")
+		t.Fatal("wrong identity or invitation")
+	}
+	if pairingAt(addr, peer, key, token, false) != 3 || pendingController() != key {
+		t.Fatal("cross-mode pairing compatibility")
 	}
 	if pairingAt(addr, peer, key, token, true) != 3 || pairingAt(addr, peer, key, token, true) != 3 ||
 		pairingAt(addr, peer, other, token, true) != 2 || pendingController() != key {
@@ -66,11 +69,16 @@ func TestPairingInvitation(t *testing.T) {
 		t.Fatal("测试应只返回一次回执，且不排队重启")
 	}
 	clear(reply[:])
-	if requestReply(addr, peer, seed, testActionFor(false), other, reply[:]) == receiverReady ||
-		requestReply(addr, peer, seed, testActionFor(true), token, reply[:]) == receiverReady ||
+	if requestReply(addr, peer, seed, testActionFor(false), other, reply[:]) != receiverReady ||
+		!bytes.Equal(bytes.TrimRight(reply[:], "\x00"), recoveryAddresses()) ||
+		!takeConnectionTest() {
+		t.Fatal("跨模式测试应返回回执和局域网恢复地址")
+	}
+	clear(reply[:])
+	if requestReply(addr, peer, seed, testActionFor(true), token, reply[:]) == receiverReady ||
 		reply != [128]byte{} ||
 		takeConnectionTest() || r.state() != 1 {
-		t.Fatal("模式或启动标识不符时不得回执")
+		t.Fatal("启动标识不符时不得回执")
 	}
 	if contactAddress(addr, peer, seed, true, other) != receiverReady || setInvitation(token) || stopForUpdate() {
 		t.Fatal("queued restart must win")
