@@ -289,7 +289,7 @@ import SwiftUI
                     .font(.subheadline.weight(.semibold))
 
                 if desktopReady {
-                    Text("远程桌面已就绪。点下方按钮登录桌面；若开启了自动登录，稍等片刻会自动完成。")
+                    Text("Mac 已跳过文件保险箱到达登录界面，点下方按钮登录桌面，进桌面后这里会自动变绿完成。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     PrimaryActionButton(title: desktopButton, systemImage: "desktopcomputer") {

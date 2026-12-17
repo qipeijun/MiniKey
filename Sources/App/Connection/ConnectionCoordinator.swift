@@ -683,8 +683,8 @@ enum AccessFailure: Error {
                 note = ticket.acknowledged
                     ? "Mac 正在倒计时并关闭系统…（\(round)/\(maxRounds)）"
                     : "正在确认 Mac 是否开始重启…（\(round)/\(maxRounds)）"
-            } else if ticket.returned != nil {
-                note = "Mac 已开机，等待登录桌面后自动上线…（\(round)/\(maxRounds)）"
+            } else if ticket.returned != nil || desktopEndpoint != nil {
+                note = "Mac 已开机到登录界面！请点下方按钮打开远程桌面登录，登录后自动上线…（\(round)/\(maxRounds)）"
             } else if ticket.unlockRequestedAt != nil {
                 note = "磁盘密码已提交，等待 Mac 继续开机上线…（\(round)/\(maxRounds)）"
             } else {

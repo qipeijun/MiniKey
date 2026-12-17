@@ -414,7 +414,7 @@ import SwiftUI
                                 try Pairing.start(trust)
                                 online = true
                                 tick = 0
-                                automationAuthorized = event("get name")
+                                automationAuthorized = AuthRestart.isConfigured || event("get name")
                                 status = automationAuthorized ? ("正在接收 · " + trust.ip) : "已在线，但缺少重启权限（请点击上方授权）"
                             } catch AccessFailure.invalid {
                                 failed = true
@@ -510,6 +510,22 @@ import SwiftUI
             guard ContinuousClock.now < limit, MKReceiverState(0) == 2 else {
                 lastRequestResult = "请求已过期，未请求系统重启"
                 return false
+            }
+            // 若已开启认证重启且本机启用了 FileVault，执行 fdesetup authrestart 跳过锁盘；
+            // 失败时绝不降级为普通重启，防止把 Mac 锁死在文件保险箱界面。
+            if AuthRestart.isConfigured {
+                let fvStatus = await AuthRestart.inspect()
+                if fvStatus.fileVaultOn {
+                    let result = await AuthRestart.executeRestart()
+                    if result.ok {
+                        warning = ""
+                        lastRequestResult = "已执行认证重启（跳过文件保险箱），正在重启"
+                        return true
+                    }
+                    warning = "认证重启失败，已阻止普通重启以免锁死文件保险箱：" + result.detail
+                    lastRequestResult = "认证重启失败：" + (result.detail.isEmpty ? "请重新开启认证重启" : result.detail)
+                    return false
+                }
             }
             let accepted = event("restart")
             lastRequestResult = accepted ? "已交给系统，等待重启" : "系统未接受请求，请检查自动化权限"
@@ -689,6 +705,7 @@ import SwiftUI
                             if editingAddress { listenerSetupCard } else { trustedPeersCard }
                         }
                     }
+                    AuthRestartCard()
                     DisclosureGroup("登录与启动设置") { LoginTools() }
                 }
                 .frame(maxWidth: 580)

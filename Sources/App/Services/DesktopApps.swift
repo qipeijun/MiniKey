@@ -410,4 +410,393 @@
             }
         }
     }
+
+    // MARK: - 方案 B：认证重启（跳过本次文件保险箱）与登录前 tailscaled 检测
+
+    /// 认证重启运行状态快照。
+    struct AuthRestartStatus: Equatable, Sendable {
+        /// 本机是否开启了文件保险箱（FileVault）。
+        let fileVaultOn: Bool
+        /// 本机硬件与系统是否支持 fdesetup authrestart。
+        let supported: Bool
+        /// 是否已安装最小权限 sudoers 规则。
+        let sudoersInstalled: Bool
+        /// 本机钥匙串是否已保存认证重启密码。
+        let passwordSaved: Bool
+        /// 是否检测到系统级登录前 Tailscale 守护进程（tailscaled LaunchDaemon）。
+        let preLoginTailscaleReady: Bool
+
+        /// 认证重启是否已配置完成并可直接执行。
+        var enabled: Bool { fileVaultOn && supported && sudoersInstalled && passwordSaved }
+    }
+
+    /// 仅在 macOS 本机管理认证重启（fdesetup authrestart）：
+    /// - 密码仅存于本机登录钥匙串，不落盘、不写入命令行参数；
+    /// - sudoers 规则严格限定只允许当前用户免密执行 fdesetup authrestart 两条精确命令。
+    @MainActor enum AuthRestart {
+        private static let sudoersPath = "/etc/sudoers.d/minikey-authrestart"
+        private static let serviceName = "MiniKey.AuthRestart.v1"
+
+        private static var validUserName: String? {
+            let user = NSUserName()
+            guard !user.isEmpty, user.count <= 63,
+                user.range(of: "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}$", options: .regularExpression) != nil
+            else { return nil }
+            return user
+        }
+
+        private static func keychainQuery(for user: String) -> [String: Any] {
+            [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: serviceName,
+                kSecAttrAccount as String: user,
+            ]
+        }
+
+        private static func readPassword() -> String? {
+            guard let user = validUserName else { return nil }
+            var query = keychainQuery(for: user)
+            query[kSecReturnData as String] = true
+            query[kSecMatchLimit as String] = kSecMatchLimitOne
+            var item: CFTypeRef?
+            guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+                let data = item as? Data,
+                let password = String(data: data, encoding: .utf8), !password.isEmpty
+            else { return nil }
+            return password
+        }
+
+        private static func savePassword(_ password: String) -> Bool {
+            guard let user = validUserName, let data = password.data(using: .utf8) else { return false }
+            let query = keychainQuery(for: user)
+            var status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+            if status == errSecItemNotFound {
+                var add = query
+                add[kSecValueData as String] = data
+                status = SecItemAdd(add as CFDictionary, nil)
+            }
+            return status == errSecSuccess
+        }
+
+        private static func deletePassword() {
+            guard let user = validUserName else { return }
+            _ = SecItemDelete(keychainQuery(for: user) as CFDictionary)
+        }
+
+        /// 当前是否已启用认证重启（需同时存在 sudoers 规则和钥匙串密码）。
+        static var isConfigured: Bool {
+            FileManager.default.fileExists(atPath: sudoersPath) && readPassword() != nil
+        }
+
+        /// 异步采集本机 FileVault、认证重启与登录前 tailscaled 状态。
+        static func inspect() async -> AuthRestartStatus {
+            let saved = readPassword() != nil
+            let sudoers = FileManager.default.fileExists(atPath: sudoersPath)
+            return await Task.detached(priority: .utility) {
+                let fvOn = runSimple("/usr/bin/fdesetup", args: ["isactive"]).exitCode == 0
+                let supportedRes = runSimple("/usr/bin/fdesetup", args: ["supportsauthrestart"])
+                let supported = supportedRes.exitCode == 0
+                    && supportedRes.output.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true"
+                let daemonReady = detectPreLoginTailscale()
+                return AuthRestartStatus(
+                    fileVaultOn: fvOn,
+                    supported: supported,
+                    sudoersInstalled: sudoers,
+                    passwordSaved: saved,
+                    preLoginTailscaleReady: daemonReady
+                )
+            }.value
+        }
+
+        /// 一键开启认证重启：安装最小权限 sudoers → 不重启预校验密码与 FileVault 资格 → 存入本机登录钥匙串。
+        static func enable(password: String) async -> (ok: Bool, message: String) {
+            guard !password.isEmpty, !password.utf8.contains(0) else {
+                return (false, "请输入当前 Mac 账户的登录密码。")
+            }
+            guard let user = validUserName else {
+                return (false, "无法识别当前 macOS 账户短名称。")
+            }
+            let status = await inspect()
+            guard status.fileVaultOn else {
+                return (false, "当前 Mac 未开启文件保险箱，无需配置认证重启。")
+            }
+            guard status.supported else {
+                return (false, "当前系统或硬件不支持 fdesetup 认证重启。")
+            }
+
+            if !status.sudoersInstalled {
+                guard installSudoers(for: user) else {
+                    return (false, "未完成管理员授权，已取消开启认证重启。")
+                }
+            }
+
+            // 用 -delayminutes -1 真实校验密码与 FileVault 解锁资格，不立刻重启 Mac。
+            let verified = await runAuthRestart(user: user, password: password, dryVerifyOnly: true)
+            guard verified.ok else {
+                return (false, "密码校验未通过（请确认输入的是本机登录密码，且该账户已开启文件保险箱解锁资格）。" + (verified.detail.isEmpty ? "" : " " + verified.detail))
+            }
+            guard savePassword(password) else {
+                return (false, "密码校验通过，但写入本机登录钥匙串失败，请解锁钥匙串后重试。")
+            }
+            return (true, "已开启认证重启！手机点重启时将自动跳过文件保险箱，直接到达登录界面。")
+        }
+
+        /// 一键关闭认证重启：删除钥匙串密码并清理 sudoers 规则。
+        static func disable() -> (ok: Bool, message: String) {
+            deletePassword()
+            if FileManager.default.fileExists(atPath: sudoersPath) {
+                let script = "do shell script \"/bin/rm -f \(sudoersPath)\" with administrator privileges"
+                guard runAppleScript(script) else {
+                    return (false, "已清除钥匙串密码，但未移除系统授权文件（你取消了管理员弹窗）。")
+                }
+            }
+            return (true, "已关闭认证重启，后续远程重启将使用普通系统重启。")
+        }
+
+        /// 收到手机重启请求倒计时结束后调用：通过内存 Pipe 执行 fdesetup authrestart，绝不落盘。
+        static func executeRestart() async -> (ok: Bool, detail: String) {
+            guard let user = validUserName else {
+                return (false, "无法识别当前账户名称")
+            }
+            guard FileManager.default.fileExists(atPath: sudoersPath) else {
+                return (false, "缺少认证重启授权文件，请在 Mac 归航重新开启")
+            }
+            guard let password = readPassword() else {
+                return (false, "读取钥匙串中的认证重启密码失败，请在 Mac 归航重新开启")
+            }
+            return await runAuthRestart(user: user, password: password, dryVerifyOnly: false)
+        }
+
+        private static func installSudoers(for user: String) -> Bool {
+            let line = "\(user) ALL=(root) NOPASSWD: /usr/bin/fdesetup authrestart -inputplist, /usr/bin/fdesetup authrestart -delayminutes -1 -inputplist"
+            let shell = """
+            tmp=$(/usr/bin/mktemp /tmp/minikey-sudoers.XXXXXX) && \
+            printf '%s\\n' '\(line)' > "$tmp" && \
+            /usr/sbin/visudo -cf "$tmp" >/dev/null && \
+            /usr/bin/install -o root -g wheel -m 0440 "$tmp" '\(sudoersPath)' && \
+            /bin/rm -f "$tmp"
+            """
+            let escaped = shell
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            return runAppleScript("do shell script \"\(escaped)\" with administrator privileges")
+        }
+
+        private static func runAppleScript(_ source: String) -> Bool {
+            guard let script = NSAppleScript(source: source) else { return false }
+            var error: NSDictionary?
+            script.executeAndReturnError(&error)
+            return error == nil
+        }
+
+        private static func runAuthRestart(user: String, password: String, dryVerifyOnly: Bool) async -> (ok: Bool, detail: String) {
+            let payload: [String: String] = ["Username": user, "Password": password]
+            guard let initialData = try? PropertyListSerialization.data(fromPropertyList: payload, format: .xml, options: 0)
+            else { return (false, "无法生成认证数据") }
+            return await Task.detached(priority: .userInitiated) {
+                var plistData = initialData
+                defer { plistData.resetBytes(in: 0..<plistData.count) }
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+                proc.arguments = dryVerifyOnly
+                    ? ["-n", "/usr/bin/fdesetup", "authrestart", "-delayminutes", "-1", "-inputplist"]
+                    : ["-n", "/usr/bin/fdesetup", "authrestart", "-inputplist"]
+                let stdinPipe = Pipe()
+                let outPipe = Pipe()
+                proc.standardInput = stdinPipe
+                proc.standardOutput = outPipe
+                proc.standardError = outPipe
+                do {
+                    try proc.run()
+                    stdinPipe.fileHandleForWriting.write(plistData)
+                    try? stdinPipe.fileHandleForWriting.close()
+                } catch {
+                    return (false, "启动 fdesetup 失败")
+                }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 15) {
+                    if proc.isRunning { proc.terminate() }
+                }
+                let output = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                proc.waitUntilExit()
+                return (proc.terminationStatus == 0, output)
+            }.value
+        }
+
+        nonisolated private static func runSimple(_ executable: String, args: [String]) -> (exitCode: Int32, output: String) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: executable)
+            proc.arguments = args
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            do { try proc.run() } catch { return (-1, "") }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            return (proc.terminationStatus, String(decoding: data, as: UTF8.self))
+        }
+
+        nonisolated private static func detectPreLoginTailscale() -> Bool {
+            let fm = FileManager.default
+            if let files = try? fm.contentsOfDirectory(atPath: "/Library/LaunchDaemons") {
+                if files.contains(where: { $0.lowercased().contains("tailscale") && $0.hasSuffix(".plist") }) {
+                    return true
+                }
+            }
+            let ps = runSimple("/bin/ps", args: ["-eo", "comm"])
+            return ps.output.split(separator: "\n").contains {
+                let line = $0.trimmingCharacters(in: .whitespaces)
+                return line.hasSuffix("/tailscaled") || line == "tailscaled"
+            }
+        }
+    }
+
+    /// Mac 端「方案 B：跳过文件保险箱重启」傻瓜式配置卡片。
+    @MainActor struct AuthRestartCard: View {
+        @State private var status: AuthRestartStatus?
+        @State private var password = ""
+        @State private var working = false
+        @State private var feedback = ""
+        @State private var feedbackIsError = false
+
+        private let daemonSetupCommand = """
+        osascript -e 'quit app "Tailscale"' && brew install tailscale && sudo $(brew --prefix)/bin/tailscaled install-system-daemon && sudo $(brew --prefix)/bin/tailscale up
+        """
+
+        var body: some View {
+            SurfaceCard(spacing: 14) {
+                HStack {
+                    Label("跳过文件保险箱重启（5G 外网推荐）", systemImage: "lock.open.desktopcomputer")
+                        .font(.headline)
+                    Spacer()
+                    if let status {
+                        if !status.fileVaultOn {
+                            StatusPill(title: "未开文件保险箱", tone: .online)
+                        } else if status.enabled && status.preLoginTailscaleReady {
+                            StatusPill(title: "已就绪", tone: .online)
+                        } else if status.enabled {
+                            StatusPill(title: "待配登录前网络", tone: .warning)
+                        } else {
+                            StatusPill(title: "未开启", tone: .neutral)
+                        }
+                    }
+                }
+
+                if let status {
+                    if !status.fileVaultOn {
+                        Text("这台 Mac 没有开启文件保险箱，手机重启时不会停在锁盘界面。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("保留文件保险箱加密保护，手机发起重启时自动跳过锁盘直达登录界面，再用 Jump Desktop 远程登录即可。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        // 第 1 项：认证重启
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Image(systemName: status.enabled ? "checkmark.circle.fill" : "circle.dashed")
+                                    .foregroundStyle(status.enabled ? .green : .orange)
+                                Text(status.enabled ? "1. 认证重启已开启（重启自动跳过锁盘）" : "1. 开启认证重启（输入一次本机密码）")
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                                if status.enabled {
+                                    Button("关闭", role: .destructive) {
+                                        let res = AuthRestart.disable()
+                                        feedback = res.message
+                                        feedbackIsError = !res.ok
+                                        Task { await refresh() }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .disabled(working)
+                                }
+                            }
+
+                            if !status.enabled {
+                                HStack(spacing: 8) {
+                                    SecureField("输入当前 Mac 登录密码", text: $password)
+                                        .textFieldStyle(.roundedBorder)
+                                        .disabled(working)
+                                        .onSubmit { triggerEnable() }
+                                    Button(working ? "验证中…" : "一键开启") {
+                                        triggerEnable()
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(MKTheme.brand)
+                                    .disabled(working || password.isEmpty)
+                                }
+                                Text("点击后会弹出一次系统管理员授权，仅授权执行 fdesetup authrestart，密码仅存于本机钥匙串。")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(12)
+                        .background(MKTheme.subtleFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                        // 第 2 项：登录前 Tailscale 系统服务
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Image(systemName: status.preLoginTailscaleReady ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                    .foregroundStyle(status.preLoginTailscaleReady ? .green : .orange)
+                                Text(status.preLoginTailscaleReady
+                                    ? "2. 登录前 Tailscale 系统服务已运行"
+                                    : "2. 需切换为登录前 Tailscale 系统服务")
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                                Button("刷新") { Task { await refresh() } }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                            }
+
+                            if status.preLoginTailscaleReady {
+                                Text("Mac 到达登录界面即可通过 5G 外网连上远程桌面。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text("图形版 Tailscale.app 登录后才会联网。要从 5G 连上登录界面，需在终端切换为系统级 tailscaled（一次性配置）：")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                CommandSnippet(command: daemonSetupCommand)
+                            }
+                        }
+                        .padding(12)
+                        .background(MKTheme.subtleFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                } else {
+                    ProgressView("正在检查本机文件保险箱状态…")
+                        .controlSize(.small)
+                }
+
+                if !feedback.isEmpty {
+                    Text(feedback)
+                        .font(.caption)
+                        .foregroundStyle(feedbackIsError ? .orange : .green)
+                }
+            }
+            .task { await refresh() }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                Task { await refresh() }
+            }
+        }
+
+        private func refresh() async {
+            status = await AuthRestart.inspect()
+        }
+
+        private func triggerEnable() {
+            guard !working, !password.isEmpty else { return }
+            let input = password
+            password = ""
+            working = true
+            feedback = ""
+            Task {
+                let res = await AuthRestart.enable(password: input)
+                working = false
+                feedback = res.message
+                feedbackIsError = !res.ok
+                await refresh()
+            }
+        }
+    }
 #endif
