@@ -1,0 +1,195 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="740" viewBox="0 0 1280 740">
+  <defs>
+    <linearGradient id="canvasBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F2F6F7"/>
+      <stop offset="100%" stop-color="#E7EFF1"/>
+    </linearGradient>
+    <linearGradient id="heroGrad" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0A2636"/>
+      <stop offset="100%" stop-color="#0A5C66"/>
+    </linearGradient>
+    <linearGradient id="shimmerGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0A848B" stop-opacity="0.1"/>
+      <stop offset="50%" stop-color="#1AB0B8" stop-opacity="1"/>
+      <stop offset="100%" stop-color="#0A848B" stop-opacity="0.1"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#0B222A" flood-opacity="0.08"/>
+    </filter>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <rect width="1280" height="740" rx="28" fill="url(#canvasBg)"/>
+
+  <!-- ==================== 左侧：待命主操作页 ==================== -->
+  <g transform="translate(56 44)">
+    <!-- 顶部深海渐变设备舱 -->
+    <g filter="url(#cardShadow)">
+      <rect width="556" height="194" rx="24" fill="url(#heroGrad)"/>
+      <rect width="556" height="194" rx="24" fill="none" stroke="#FFFFFF" stroke-opacity="0.14"/>
+    </g>
+    <text x="24" y="34" font-size="14" fill="#CBE7EA" opacity="0.9">已连接 · 可随时重启</text>
+    <text x="532" y="34" font-size="14" fill="#CBE7EA" opacity="0.85" text-anchor="end">自动找回地址</text>
+
+    <!-- 设备名胶囊 -->
+    <rect x="24" y="50" width="176" height="40" rx="20" fill="#FFFFFF" fill-opacity="0.14"/>
+    <rect x="38" y="64" width="22" height="12" rx="3" fill="#FFFFFF"/>
+    <circle cx="55" cy="70" r="1.5" fill="#0A4A52"/>
+    <text x="70" y="76" font-size="18" font-weight="600" fill="#FFFFFF">Mac mini</text>
+    <text x="174" y="75" font-size="13" fill="#D5EFF1">↕</text>
+
+    <!-- 状态胶囊：在线 -->
+    <rect x="412" y="54" width="76" height="32" rx="16" fill="#FFFFFF" fill-opacity="0.16"/>
+    <circle cx="430" cy="70" r="4.5" fill="#4AE88C"/>
+    <text x="444" y="75" font-size="14" font-weight="600" fill="#FFFFFF">在线</text>
+
+    <!-- 更多圆钮 -->
+    <circle cx="514" cy="70" r="16" fill="#FFFFFF" fill-opacity="0.16"/>
+    <text x="514" y="75" font-size="16" font-weight="700" fill="#FFFFFF" text-anchor="middle">···</text>
+
+    <!-- 地址行 -->
+    <text x="24" y="124" font-size="17" fill="#FFFFFF" opacity="0.92" class="mono">user@100.x.x.x</text>
+    <text x="532" y="124" font-size="13" fill="#FFFFFF" opacity="0.7" text-anchor="end">09:41:00</text>
+
+    <!-- 底部线路胶囊 -->
+    <rect x="24" y="144" width="118" height="30" rx="15" fill="#FFFFFF" fill-opacity="0.15"/>
+    <text x="83" y="164" font-size="13" font-weight="500" fill="#FFFFFF" text-anchor="middle">Tailscale ▾</text>
+
+    <!-- 主操作卡片 -->
+    <g transform="translate(0 214)">
+      <rect width="556" height="248" rx="22" fill="#FFFFFF" stroke="#0B2A33" stroke-opacity="0.08" filter="url(#cardShadow)"/>
+      <!-- 分段选择器 -->
+      <rect x="20" y="20" width="516" height="40" rx="12" fill="#EEF3F4"/>
+      <rect x="24" y="24" width="252" height="32" rx="9" fill="#FFFFFF"/>
+      <text x="150" y="45" font-size="15" font-weight="600" fill="#0B2A33" text-anchor="middle">重启 Mac</text>
+      <text x="406" y="45" font-size="15" font-weight="500" fill="#5A7076" text-anchor="middle">解锁磁盘</text>
+
+      <!-- 大白话引导 -->
+      <text x="22" y="94" font-size="15" fill="#50666C">点下方按钮并刷一下 Face ID，Mac mini 会倒计时 10 秒后</text>
+      <text x="22" y="118" font-size="15" fill="#50666C">自动重启并跟踪上线进度。</text>
+
+      <!-- 红色主按钮 -->
+      <rect x="20" y="142" width="516" height="56" rx="16" fill="#E53935"/>
+      <text x="278" y="177" font-size="18" font-weight="600" fill="#FFFFFF" text-anchor="middle">↻  重启 Mac · Face ID</text>
+
+      <text x="22" y="226" font-size="13" fill="#7D9197">配对后开箱即用 · 每次重启需本机生物识别确认</text>
+    </g>
+
+    <!-- 底部三格快捷栏 -->
+    <g transform="translate(0 482)">
+      <rect x="0" y="0" width="176" height="84" rx="18" fill="#FFFFFF" stroke="#0B2A33" stroke-opacity="0.08"/>
+      <text x="88" y="38" font-size="22" fill="#0B2A33" text-anchor="middle">↻</text>
+      <text x="88" y="64" font-size="14" font-weight="500" fill="#0B2A33" text-anchor="middle">刷新状态</text>
+
+      <rect x="190" y="0" width="176" height="84" rx="18" fill="#FFFFFF" stroke="#0B2A33" stroke-opacity="0.08"/>
+      <text x="278" y="38" font-size="20" fill="#0B2A33" text-anchor="middle">✓</text>
+      <text x="278" y="64" font-size="14" font-weight="500" fill="#0B2A33" text-anchor="middle">测试连接</text>
+
+      <rect x="380" y="0" width="176" height="84" rx="18" fill="#FFFFFF" stroke="#0B2A33" stroke-opacity="0.08"/>
+      <g transform="translate(454 20)" fill="none" stroke="#0B2A33" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="0" y="0" width="28" height="18" rx="3"/>
+        <line x1="9" y1="23" x2="19" y2="23"/>
+        <line x1="14" y1="18" x2="14" y2="23"/>
+      </g>
+      <text x="468" y="64" font-size="14" font-weight="500" fill="#0B2A33" text-anchor="middle">远程桌面</text>
+    </g>
+
+    <text x="278" y="618" font-size="16" font-weight="600" fill="#0B2A33" text-anchor="middle">配对后首页：一键重启，零演练门禁</text>
+    <text x="278" y="644" font-size="13" fill="#637980" text-anchor="middle">点击后自动实时核验在线状态与指纹，刷脸即可发起</text>
+  </g>
+
+  <!-- ==================== 右侧：极简三步重启进度卡 ==================== -->
+  <g transform="translate(668 44)">
+    <!-- 顶部设备舱（重启跟踪态） -->
+    <g filter="url(#cardShadow)">
+      <rect width="556" height="140" rx="24" fill="url(#heroGrad)"/>
+      <rect width="556" height="140" rx="24" fill="none" stroke="#FFFFFF" stroke-opacity="0.14"/>
+    </g>
+    <rect x="24" y="24" width="176" height="40" rx="20" fill="#FFFFFF" fill-opacity="0.14"/>
+    <rect x="38" y="38" width="22" height="12" rx="3" fill="#FFFFFF"/>
+    <text x="70" y="50" font-size="18" font-weight="600" fill="#FFFFFF">Mac mini</text>
+
+    <!-- 呼吸信标状态胶囊 -->
+    <rect x="372" y="28" width="116" height="32" rx="16" fill="#FFFFFF" fill-opacity="0.16"/>
+    <circle cx="392" cy="44" r="9" fill="#5EE6EE" fill-opacity="0.28"/>
+    <circle cx="392" cy="44" r="4.5" fill="#5EE6EE"/>
+    <text x="408" y="49" font-size="14" font-weight="600" fill="#FFFFFF">等待上线</text>
+
+    <circle cx="514" cy="44" r="16" fill="#FFFFFF" fill-opacity="0.16"/>
+    <text x="514" y="49" font-size="16" font-weight="700" fill="#FFFFFF" text-anchor="middle">···</text>
+
+    <text x="24" y="96" font-size="16" fill="#FFFFFF" opacity="0.9" class="mono">user@100.x.x.x</text>
+    <rect x="24" y="106" width="96" height="24" rx="12" fill="#FFFFFF" fill-opacity="0.15"/>
+    <text x="72" y="122" font-size="12" fill="#FFFFFF" text-anchor="middle">Tailscale</text>
+
+    <!-- 三步重启进度卡 -->
+    <g transform="translate(0 160)">
+      <rect width="556" height="406" rx="22" fill="#FFFFFF" stroke="#0B2A33" stroke-opacity="0.08" filter="url(#cardShadow)"/>
+
+      <!-- 顶部：归航旋转光环 + 标题 + 实时计时器 -->
+      <g transform="translate(24 22)">
+        <circle cx="22" cy="22" r="22" fill="#2E7D32" fill-opacity="0.12"/>
+        <circle cx="22" cy="22" r="22" fill="none" stroke="#2E7D32" stroke-opacity="0.22" stroke-width="2.5"/>
+        <path d="M22 0 A22 22 0 1 1 3 33" fill="none" stroke="#2E7D32" stroke-width="2.8" stroke-linecap="round"/>
+        <g transform="translate(12 13)" fill="none" stroke="#2E7D32" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="0" y="0" width="20" height="13" rx="2.5"/>
+          <line x1="6" y1="17" x2="14" y2="17"/>
+          <line x1="10" y1="13" x2="10" y2="17"/>
+        </g>
+
+        <text x="58" y="20" font-size="17" font-weight="700" fill="#0B2A33">Mac 已到达登录界面</text>
+        <text x="58" y="40" font-size="13" fill="#637980">发起于 09:41 · Tailscale</text>
+
+        <!-- 实时等宽计时胶囊 -->
+        <rect x="444" y="8" width="64" height="28" rx="14" fill="#2E7D32" fill-opacity="0.12"/>
+        <text x="476" y="27" font-size="13" font-weight="700" fill="#2E7D32" text-anchor="middle" class="mono">01:12</text>
+      </g>
+
+      <!-- 超细流光进度条 -->
+      <rect x="24" y="80" width="508" height="4" rx="2" fill="#0A848B" fill-opacity="0.15"/>
+      <rect x="170" y="80" width="180" height="4" rx="2" fill="url(#shimmerGrad)"/>
+
+      <!-- 状态横幅 -->
+      <rect x="24" y="98" width="508" height="42" rx="12" fill="#2E7D32" fill-opacity="0.10"/>
+      <text x="40" y="124" font-size="14" fill="#1B5E20">Mac 已开机到登录界面！请点下方按钮打开远程桌面登录。</text>
+
+      <!-- 3 步线性时间轴 -->
+      <g transform="translate(26 158)">
+        <!-- 连接竖线 -->
+        <line x1="10" y1="20" x2="10" y2="110" stroke="#2E7D32" stroke-opacity="0.38" stroke-width="2"/>
+        <line x1="10" y1="110" x2="10" y2="156" stroke="#D5DFE1" stroke-width="2"/>
+
+        <!-- Step 1 -->
+        <circle cx="10" cy="10" r="10" fill="#2E7D32"/>
+        <path d="M5.5 10 l3 3 l6 -6" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        <text x="32" y="15" font-size="15" font-weight="600" fill="#0B2A33">Mac 已收到重启请求</text>
+
+        <!-- Step 2 -->
+        <circle cx="10" cy="56" r="10" fill="#2E7D32"/>
+        <path d="M5.5 56 l3 3 l6 -6" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        <text x="32" y="61" font-size="15" font-weight="600" fill="#0B2A33">Mac 已开机，可以登录桌面</text>
+        <text x="32" y="82" font-size="13" fill="#637980">持续检测上线中…（停在文件保险箱时此处直接弹出解锁框）</text>
+
+        <!-- Step 3 -->
+        <circle cx="10" cy="118" r="12" fill="#0A848B" fill-opacity="0.2"/>
+        <circle cx="10" cy="118" r="5.5" fill="#0A848B"/>
+        <text x="32" y="123" font-size="15" font-weight="600" fill="#0B2A33">登录桌面并上线</text>
+        <rect x="32" y="136" width="470" height="46" rx="14" fill="#086E75"/>
+        <text x="267" y="165" font-size="15" font-weight="600" fill="#FFFFFF" text-anchor="middle">用 Jump Desktop 打开桌面</text>
+      </g>
+
+      <!-- 底栏 -->
+      <line x1="24" y1="354" x2="532" y2="354" stroke="#E6EEF0" stroke-width="1"/>
+      <rect x="24" y="366" width="110" height="30" rx="10" fill="#EEF3F4"/>
+      <text x="79" y="386" font-size="13" font-weight="500" fill="#0B2A33" text-anchor="middle">↻ 立即刷新</text>
+      <rect x="432" y="366" width="100" height="30" rx="10" fill="#FCEAEA"/>
+      <text x="482" y="386" font-size="13" font-weight="500" fill="#C62828" text-anchor="middle">关闭进度</text>
+    </g>
+
+    <text x="278" y="618" font-size="16" font-weight="600" fill="#0B2A33" text-anchor="middle">极简三步进度：自动适配所有上线状态</text>
+    <text x="278" y="644" font-size="13" fill="#637980" text-anchor="middle">自动登录直接绿灯 · 锁盘原地解锁 · 登录界面一键 Jump Desktop</text>
+  </g>
+</svg>

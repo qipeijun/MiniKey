@@ -1,66 +1,105 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="460" viewBox="0 0 1280 460" fill="#0B2A33">
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="520" viewBox="0 0 1280 520" fill="#0B2A33">
   <defs>
     <style>
-      text { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
+      text { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; }
       .muted { fill: #5E7378; }
-      .title { font-size: 22px; font-weight: 700; }
+      .title { font-size: 20px; font-weight: 700; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
     </style>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto">
       <path d="M0 0 L10 5 L0 10 z" fill="#086E75"/>
     </marker>
   </defs>
 
-  <rect width="1280" height="460" rx="24" fill="#F2F6F7"/>
+  <rect width="1280" height="520" rx="24" fill="#F2F6F7"/>
 
-  <!-- 控制端 -->
-  <g transform="translate(60 90)">
-    <rect width="260" height="240" rx="22" fill="#FFFFFF" stroke="#D5DFE1"/>
-    <g transform="translate(40 40)">
-      <rect width="56" height="104" rx="12" fill="none" stroke="#086E75" stroke-width="4"/>
-      <rect x="20" y="8" width="16" height="5" rx="2.5" fill="#086E75"/>
+  <!-- 上半区：三端口私网直连架构 -->
+  <g transform="translate(48 36)">
+    <!-- 控制端 -->
+    <rect width="248" height="220" rx="20" fill="#FFFFFF" stroke="#D5DFE1"/>
+    <g transform="translate(44 34)">
+      <rect width="48" height="90" rx="10" fill="none" stroke="#086E75" stroke-width="3.5"/>
+      <rect x="16" y="7" width="16" height="4" rx="2" fill="#086E75"/>
     </g>
-    <g transform="translate(116 70)">
-      <rect width="104" height="66" rx="8" fill="none" stroke="#086E75" stroke-width="4"/>
-      <path d="M-10 78 H114" stroke="#086E75" stroke-width="4" stroke-linecap="round"/>
+    <g transform="translate(114 60)">
+      <rect width="90" height="58" rx="7" fill="none" stroke="#086E75" stroke-width="3.5"/>
+      <path d="M-8 68 H98" stroke="#086E75" stroke-width="3.5" stroke-linecap="round"/>
     </g>
-    <text x="130" y="186" class="title" text-anchor="middle">控制端</text>
-    <text x="130" y="216" font-size="16" class="muted" text-anchor="middle">iPhone 或另一台 Mac</text>
+    <text x="124" y="164" class="title" text-anchor="middle">控制端</text>
+    <text x="124" y="192" font-size="14" class="muted" text-anchor="middle">iPhone 或另一台 Mac</text>
+
+    <!-- 箭头 1 -->
+    <path d="M262 110 H364" stroke="#086E75" stroke-width="3" marker-end="url(#arrow)"/>
+
+    <!-- 私网通道 -->
+    <g transform="translate(376 28)">
+      <rect width="316" height="164" rx="22" fill="#DCEDEF"/>
+      <text x="158" y="54" class="title" text-anchor="middle">你自己的私网</text>
+      <text x="158" y="88" font-size="15" fill="#0B2A33" text-anchor="middle">局域网 · Tailscale 直连 · 子网路由</text>
+      <text x="158" y="118" font-size="13" class="muted" text-anchor="middle">无第三方云端中转，点对点加密直连</text>
+      <text x="158" y="140" font-size="13" class="muted" text-anchor="middle">支持 Tailscale MagicDNS 自动找回新地址</text>
+    </g>
+
+    <!-- 箭头 2 -->
+    <path d="M706 110 H806" stroke="#086E75" stroke-width="3" marker-end="url(#arrow)"/>
+
+    <!-- 目标 Mac -->
+    <g transform="translate(818 0)">
+      <rect width="366" height="220" rx="20" fill="#FFFFFF" stroke="#D5DFE1"/>
+      <text x="24" y="38" class="title">目标 Mac（仅私网开放）</text>
+
+      <rect x="20" y="54" width="326" height="44" rx="12" fill="#F2F6F7"/>
+      <rect x="30" y="62" width="64" height="28" rx="8" fill="#086E75"/>
+      <text x="62" y="81" font-size="14" font-weight="700" fill="#FFFFFF" text-anchor="middle" class="mono">22</text>
+      <text x="108" y="81" font-size="14" fill="#0B2A33">SSH · 核对主机指纹 / 解锁文件保险箱</text>
+
+      <rect x="20" y="106" width="326" height="44" rx="12" fill="#F2F6F7"/>
+      <rect x="30" y="114" width="64" height="28" rx="8" fill="#086E75"/>
+      <text x="62" y="133" font-size="14" font-weight="700" fill="#FFFFFF" text-anchor="middle" class="mono">42462</text>
+      <text x="108" y="133" font-size="14" fill="#0B2A33">归航接收端 · 接收重启与上线核实</text>
+
+      <rect x="20" y="158" width="326" height="44" rx="12" fill="#F2F6F7"/>
+      <rect x="30" y="166" width="64" height="28" rx="8" fill="#086E75"/>
+      <text x="62" y="185" font-size="14" font-weight="700" fill="#FFFFFF" text-anchor="middle" class="mono">5900</text>
+      <text x="108" y="185" font-size="14" fill="#0B2A33">屏幕共享 · Jump Desktop 登录桌面</text>
+    </g>
   </g>
 
-  <!-- 网络 -->
-  <path d="M330 210 H470" stroke="#086E75" stroke-width="3" marker-end="url(#arrow)"/>
-  <g transform="translate(480 120)">
-    <rect width="300" height="180" rx="90" fill="#DCEDEF"/>
-    <text x="150" y="80" class="title" text-anchor="middle">私网</text>
-    <text x="150" y="112" font-size="15" class="muted" text-anchor="middle">局域网 · Tailscale</text>
-    <text x="150" y="136" font-size="15" class="muted" text-anchor="middle">直连或子网路由</text>
-  </g>
-  <path d="M790 210 H900" stroke="#086E75" stroke-width="3" marker-end="url(#arrow)"/>
+  <!-- 下半区：三种真正能跑通外网重启上线的方案 -->
+  <g transform="translate(48 286)">
+    <text x="0" y="20" font-size="17" font-weight="700" fill="#0B2A33">5G 外网重启后如何连回 Mac？（按你的环境任选一种）</text>
 
-  <!-- 目标 Mac -->
-  <g transform="translate(910 60)">
-    <rect width="310" height="300" rx="22" fill="#FFFFFF" stroke="#D5DFE1"/>
-    <text x="28" y="48" class="title">要重启的 Mac</text>
-    <g font-size="16">
-      <rect x="24" y="72" width="262" height="60" rx="14" fill="#F2F6F7"/>
-      <rect x="38" y="86" width="72" height="32" rx="10" fill="#086E75"/>
-      <text x="74" y="108" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">22</text>
-      <text x="124" y="99">SSH</text>
-      <text x="124" y="121" font-size="14" class="muted">核对身份、解锁磁盘</text>
+    <!-- 方案 A -->
+    <g transform="translate(0 38)">
+      <rect width="378" height="160" rx="18" fill="#FFFFFF" stroke="#D5DFE1"/>
+      <rect x="18" y="18" width="80" height="26" rx="13" fill="#2E7D32" fill-opacity="0.14"/>
+      <text x="58" y="36" font-size="13" font-weight="700" fill="#2E7D32" text-anchor="middle">最省心</text>
+      <text x="108" y="37" font-size="15.5" font-weight="700" fill="#0B2A33">关闭文件保险箱 + 自动登录</text>
+      <text x="18" y="74" font-size="14" class="muted">• 无需额外硬件，适合家里或固定可信环境</text>
+      <text x="18" y="100" font-size="14" class="muted">• 重启后自动进桌面，拉起 Tailscale 与归航</text>
+      <text x="18" y="126" font-size="14" class="muted">• 1～2 分钟手机自动绿灯完成，停电也能恢复</text>
+    </g>
 
-      <rect x="24" y="144" width="262" height="60" rx="14" fill="#F2F6F7"/>
-      <rect x="38" y="158" width="72" height="32" rx="10" fill="#086E75"/>
-      <text x="74" y="180" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">42462</text>
-      <text x="124" y="171">归航接收端</text>
-      <text x="124" y="193" font-size="14" class="muted">只接受重启请求</text>
+    <!-- 方案 B -->
+    <g transform="translate(403 38)">
+      <rect width="378" height="160" rx="18" fill="#FFFFFF" stroke="#086E75" stroke-width="1.5"/>
+      <rect x="18" y="18" width="80" height="26" rx="13" fill="#086E75" fill-opacity="0.14"/>
+      <text x="58" y="36" font-size="13" font-weight="700" fill="#086E75" text-anchor="middle">保留加密</text>
+      <text x="108" y="37" font-size="15.5" font-weight="700" fill="#0B2A33">认证重启 + 登录前 tailscaled</text>
+      <text x="18" y="74" font-size="14" class="muted">• 仅一台 Mac 且保留文件保险箱加密保护</text>
+      <text x="18" y="100" font-size="14" class="muted">• 归航内置一键认证重启，跳过锁盘到登录界面</text>
+      <text x="18" y="126" font-size="14" class="muted">• 登录前 tailscaled 联网 → 手机登桌面即上线</text>
+    </g>
 
-      <rect x="24" y="216" width="262" height="60" rx="14" fill="#F2F6F7"/>
-      <rect x="38" y="230" width="72" height="32" rx="10" fill="#086E75"/>
-      <text x="74" y="252" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">5900</text>
-      <text x="124" y="243">屏幕共享</text>
-      <text x="124" y="265" font-size="14" class="muted">判断能否登录桌面</text>
+    <!-- 方案 C -->
+    <g transform="translate(806 38)">
+      <rect width="378" height="160" rx="18" fill="#FFFFFF" stroke="#D5DFE1"/>
+      <rect x="18" y="18" width="80" height="26" rx="13" fill="#E65100" fill-opacity="0.14"/>
+      <text x="58" y="36" font-size="13" font-weight="700" fill="#E65100" text-anchor="middle">最稳妥</text>
+      <text x="108" y="37" font-size="15.5" font-weight="700" fill="#0B2A33">Tailscale 子网路由 / 同 Wi-Fi</text>
+      <text x="18" y="74" font-size="14" class="muted">• 同局域网放一台 Apple TV 或软路由做中转</text>
+      <text x="18" y="100" font-size="14" class="muted">• 保留文件保险箱，重启锁盘时直接手机解锁</text>
+      <text x="18" y="126" font-size="14" class="muted">• 即使突发停电卡在锁盘也能从 5G 远程解锁</text>
     </g>
   </g>
-
-  <text x="640" y="418" font-size="17" class="muted" text-anchor="middle">这三个端口只在私网里开放，不要映射到公网</text>
 </svg>
