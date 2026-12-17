@@ -17,6 +17,7 @@ import SwiftUI
     var focused: FocusState<Bool>.Binding
     let onUnlock: (Bool) -> Void
     let onOpenDesktop: () -> Void
+    let onRegisterDrill: () -> Void
     let onRequestFinish: () -> Void
 
     var body: some View {
@@ -24,16 +25,22 @@ import SwiftUI
             SurfaceCard(spacing: 16) {
                 header(pending)
 
-                if !flow.note.isEmpty && flow.stage != .restarting && flow.stage != .sending {
+                if let failure = pending.rehearsalFailure {
+                    banner(failure, tone: .warning)
+                } else if !flow.note.isEmpty && flow.stage != .restarting && flow.stage != .sending {
                     banner(flow.note, tone: noteTone)
                 }
 
                 VStack(alignment: .leading, spacing: 0) {
                     step1Request(pending)
-                    if flow.stage != .restarting && flow.stage != .sending {
+                    if flow.stage != .restarting && flow.stage != .sending && pending.rehearsalFailure == nil {
                         step2OnlineOrUnlock(pending)
                         step3Desktop(pending)
-                        step4Verify(pending)
+                        if pending.isRehearsal {
+                            rehearsalConfirmation(pending)
+                        } else {
+                            step4Verify(pending)
+                        }
                     }
                 }
 
@@ -60,15 +67,19 @@ import SwiftUI
     private func header(_ pending: RecoveryRecord) -> some View {
         HStack(alignment: .top, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(pending.action == .restart ? "重启与恢复进度" : "磁盘解锁进度")
+                Text(pending.isRehearsal ? "现场重启演练" : (pending.action == .restart ? "重启与恢复进度" : "磁盘解锁进度"))
                     .font(.headline)
                 Text("\(pending.started.formatted(date: .omitted, time: .shortened)) · \(pending.route.title)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            if flow.busy {
+            if pending.rehearsalFailure != nil {
+                StatusPill(title: "未通过", tone: .warning)
+            } else if flow.busy {
                 StatusPill(title: stepShortTitle, systemImage: "arrow.triangle.2.circlepath", tone: .active, pulsing: true)
+            } else if pending.isRehearsal && pending.returned != nil {
+                StatusPill(title: flow.mayRegister(device) ? "待确认" : "待核实", tone: .warning)
             } else {
                 StatusPill(title: "跟踪中", tone: .warning)
             }
@@ -79,6 +90,7 @@ import SwiftUI
         switch flow.stage {
         case .checking: return "检查中"
         case .restarting: return "发送重启"
+        case .awaitingRestart: return "等待重启"
         case .recovering: return "等待上线"
         case .authorizing: return "等待确认"
         case .sending: return "提交中"
@@ -197,13 +209,21 @@ import SwiftUI
                 } else {
                     MKGlassContainer(spacing: 8) {
                         HStack(spacing: 8) {
-                            Button("仅检查状态") { flow.inspect() }
-                                .disabled(flow.coolingDown)
-                                .mkGlassButtonStyle()
-                                .controlSize(.small)
-                            Button("等待重新上线") { flow.inspect(wait: true) }
-                                .mkGlassButtonStyle()
-                                .controlSize(.small)
+                            if pending.isRehearsal {
+                                if !flow.mayRegister(device) {
+                                    Button(pending.returned == nil ? "继续观察" : "已远程登录，核实重启") { flow.reconcile() }
+                                        .disabled(flow.coolingDown)
+                                        .mkGlassButtonStyle(prominent: true, tint: MKTheme.brand)
+                                }
+                            } else {
+                                Button("仅检查状态") { flow.inspect() }
+                                    .disabled(flow.coolingDown)
+                                    .mkGlassButtonStyle()
+                                    .controlSize(.small)
+                                Button("等待重新上线") { flow.inspect(wait: true) }
+                                    .mkGlassButtonStyle()
+                                    .controlSize(.small)
+                            }
                         }
                     }
                     .disabled(flow.stage != .idle || device.identityBlocked == true)
@@ -218,6 +238,10 @@ import SwiftUI
     }
 
     private func step2Title(_ pending: RecoveryRecord) -> String {
+        if flow.stage == .awaitingRestart { return "等待 Mac 开始重启" }
+        if pending.isRehearsal && pending.returned != nil {
+            return flow.mayRegister(device) ? "已核实新启动" : "已重新连接，等待核实新启动"
+        }
         if flow.statusExpired { return "状态已过期，请复查" }
         if flow.evidence == .locked { return "等待 FileVault 磁盘解锁" }
         if flow.online() {
@@ -230,6 +254,7 @@ import SwiftUI
         switch flow.stage {
         case .checking: return "正在核验主机与启动阶段…"
         case .restarting: return "正在发送重启请求…"
+        case .awaitingRestart: return "正在观察原连接是否断开…"
         case .recovering: return "正在等待目标重新上线…"
         case .authorizing: return "等待本机身份确认…"
         case .sending: return "正在提交，请勿重复操作…"
@@ -368,6 +393,24 @@ import SwiftUI
     }
 
     // MARK: - Step 4: 核实桌面与 UU
+    private func rehearsalConfirmation(_ pending: RecoveryRecord) -> some View {
+        TimelineRow(state: flow.mayRegister(device) ? .active : .pending, isLast: true) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("确认日后不用到场也能恢复").font(.subheadline.weight(.semibold))
+                if flow.mayRegister(device) {
+                    PrimaryActionButton(title: "确认恢复并开启日常远程重启", systemImage: "checkmark.shield") {
+                        onRegisterDrill()
+                    }
+                } else {
+                    Text(pending.returned == nil
+                        ? "请留在 Mac 旁。若必须在现场输入密码，先恢复电脑，再结束本次演练。"
+                        : "请在 20 分钟内从外网登录并操作桌面，再回到归航核实。现场解锁过就请结束演练。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
     private func step4Verify(_ pending: RecoveryRecord) -> some View {
         let bothDone = pending.desktop != nil && pending.uu != nil
         let state: TimelineNodeState =
@@ -426,7 +469,7 @@ import SwiftUI
     private func footer(_ pending: RecoveryRecord) -> some View {
         MKGlassContainer(spacing: 10) {
             HStack(spacing: 10) {
-                if pending.origin != nil {
+                if pending.origin != nil && !pending.isRehearsal {
                     Button {
                         flow.reconcile()
                     } label: {
@@ -438,7 +481,7 @@ import SwiftUI
                     .disabled(flow.busy)
                 }
                 Spacer()
-                Button("结束跟踪", role: .destructive) {
+                Button(pending.isRehearsal ? "结束演练" : "结束跟踪", role: .destructive) {
                     onRequestFinish()
                 }
                 .mkGlassButtonStyle()
@@ -624,7 +667,7 @@ private struct TimelineRow<Content: View>: View {
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("1. 留在目标 Mac 旁，使用外网/蜂窝网络，确认接收端在线。").font(.caption)
-                    Text("2. 点击下方开始观察，等提示出现后再从目标 Mac 系统菜单手动重启。").font(.caption)
+                    Text("2. 这里仅观察手动重启。要从手机发起，请回设备页点「现场重启演练」。").font(.caption)
                     Text("3. 观察到恢复后实际远程登录桌面，点「仅检查状态」，20 分钟内完成登记。").font(.caption)
                 }
                 .foregroundStyle(.secondary)
@@ -640,7 +683,7 @@ private struct TimelineRow<Content: View>: View {
                 if flow.busy {
                     HStack {
                         ProgressView().controlSize(.small)
-                        Text("正在观察演练过程…").font(.callout).foregroundStyle(.secondary)
+                        Text(flow.stage == .awaitingRestart ? "等待在 Mac 上操作" : "正在检查演练进度…").font(.callout).foregroundStyle(.secondary)
                         Spacer()
                         Button("停止") { flow.cancel() }
                             .buttonStyle(.bordered)
@@ -648,7 +691,7 @@ private struct TimelineRow<Content: View>: View {
                     }
                 } else {
                     PrimaryActionButton(
-                        title: "开始单机演练 · 仅观察",
+                        title: "我在 Mac 上重启 · 手机仅观察",
                         systemImage: "eye"
                     ) {
                         flow.rehearse()

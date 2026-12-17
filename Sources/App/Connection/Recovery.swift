@@ -18,7 +18,7 @@ enum RecoveryMode: String, Codable, CaseIterable, Sendable {
         switch self {
         case .untested: return "默认不发起重启。先在现场验证重启后还能从外网进入桌面。"
         case .gateway: return "外网访问需要另一台常在线的 Tailscale 子网路由，能在磁盘解锁前到达 Mac。"
-        case .managed: return "先在目标端准备认证重启、登录前联网与屏幕共享。演练只检查连接，不会主动重启或输入密码。"
+        case .managed: return "需要认证重启、登录前联网和屏幕共享。首次请留在 Mac 旁，确认不用在现场解锁也能远程登录。"
         }
     }
 }
@@ -41,6 +41,8 @@ enum BootEvidence: Int32, Sendable {
 enum ReceiverOperation: Sendable {
     /// 仅请求已配对的 Mac 回执，不触发重启倒计时。
     case test
+    /// 用户在目标旁明确确认的首次真实重启，需单独验证恢复。
+    case rehearsal
     /// 单独确认后，请求正常重启。
     case restart
 }
@@ -64,6 +66,11 @@ struct RecoveryRecord: Codable, Equatable, Sendable {
     var receipt: Int32?
     var desktop: Date?
     var uu: Date?
+    /// 旧版记录缺省为普通任务。演练须保留至用户确认恢复或明确结束。
+    var rehearsal: Bool?
+    /// 已明确无法验证登录前恢复时，重开应用也不能补记成功。
+    var rehearsalFailure: String?
+    var isRehearsal: Bool { action == .restart && rehearsal == true }
     var headline: String {
         switch action {
         case .restart: return acknowledged ? "已接收重启请求，执行结果待确认" : "重启请求待核实，不会再发"

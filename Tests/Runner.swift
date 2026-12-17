@@ -88,7 +88,11 @@ import Foundation
             permission: { _ in self.grants.isEmpty ? .allowed : self.grants.removeFirst() },
             resolve: { _ in self.resolved },
             receiverApproval: { _, operation in
-                await self.step(operation == .test ? "approveTest" : "approveRestart")
+                switch operation {
+                case .test: await self.step("approveTest")
+                case .rehearsal: await self.step("approveRehearsal")
+                case .restart: await self.step("approveRestart")
+                }
                 if self.abortApproval { throw AccessFailure.cancelled }
                 if let reason = self.restartFailure { throw reason }
                 return Data(repeating: 7, count: 32)
@@ -106,7 +110,10 @@ import Foundation
                 }
                 await self.step("restart")
                 return self.restartResult
-            }, rest: { await Task.yield() })
+            }, rest: {
+                if self.suspendAt == "wait" { await self.step("wait") }
+                else { await Task.yield() }
+            })
         return ConnectionCoordinator(
             library: LibraryState(devices: [d], selected: d.id), services: services, journal: journal)
     }
@@ -134,6 +141,7 @@ import Foundation
         await relocationTests()
         await deviceListTests()
         await connectionTestFlow()
+        await onSiteRehearsal()
         await restartFeedbackTests()
         await recoveryTests()
         await trustTests()
@@ -518,12 +526,23 @@ extension Runner {
         d.observedReturn = nil
         d.drillAt = nil
         precondition(d.valid && !d.rehearsed)
+        let observing = Sim()
+        observing.boots = [.system]
+        observing.suspendAt = "wait"
+        let observation = observing.flow(d)
+        observation.rehearse()
+        await until { observing.pending != nil }
+        precondition(!observation.transitionSeen && observation.stage != .recovering,
+            "Mac 还在线，等待现场操作时不能显示等待重新上线")
+        precondition(observation.pending == nil && !observing.calls.contains("restart"))
+        observation.cancel()
+        observing.resume()
         let imported = DeviceTransfer.draft(from: try! DeviceTransfer(d).encode())!
         precondition(
             imported.route == .tail && imported.recovery == .untested && !imported.hasReceiver)
         let sim = Sim()
         sim.checks = [.verified, .verified, .unavailable, .verified, .verified, .verified, .verified]
-        sim.boots = [.system, .unknown, .system]
+        sim.boots = [.system, .unknown, .unknown, .system]
         sim.markers = [Data(repeating: 8, count: 32)]
         sim.screens = [true, false, true]
         let f = sim.flow(d)
@@ -956,6 +975,110 @@ extension Runner {
 }
 
 extension Runner {
+    static func onSiteRehearsal() async {
+        var d = mac
+        d.route = .tail
+        d.host = "100.72.1.10"
+        d.watch = true
+        d.mode = .managed
+        d.receiverKey = Data(repeating: 4, count: 32).base64EncodedString()
+        d.controllerKey = Data(repeating: 7, count: 32).base64EncodedString()
+        d.connectionTestedAt = Date()
+        let origin = Data(repeating: 5, count: 32)
+        let newBoot = Data(repeating: 6, count: 32)
+        for issue in ["untested", "noScreen", "offline", "revoked", "cancel", "changed", "oldMode", "stale"] {
+            var profile = d
+            let sim = Sim()
+            if issue == "untested" { profile.connectionTestedAt = nil }
+            if issue == "oldMode" { profile.mode = .untested }
+            if issue == "noScreen" { sim.screens = [false] }
+            if issue == "revoked" { sim.grants = [.allowed, .allowed, .denied] }
+            if issue == "cancel" { sim.restartFailure = .cancelled }
+            if issue == "changed" { sim.markers = [origin, origin, newBoot] }
+            sim.checks = [issue == "offline" ? .unavailable : .verified, .verified]
+            sim.boots = [.system]
+            let f = sim.flow(profile)
+            f.refreshPresence(automatic: true)
+            await until { !f.busy }
+            if issue == "stale" { profile.id = UUID() }
+            f.requestRehearsal(confirmedOnSite: profile)
+            await until { !f.busy }
+            precondition(!sim.calls.contains("restart") && f.pending == nil && !f.canRestart && f.restartError != nil)
+        }
+        print("PASS 未测试、非单机、共享未开、离线、撤权、取消认证、启动变化、过期设备均不发演练请求")
+
+        for scenario in ["ok", "locked", "signedIn", "noBreak", "noReply", "sameBoot", "refused", "background", "cold", "revoked"] {
+            let sim = Sim()
+            sim.journal = RecoveryJournal()
+            sim.checks = [.verified, .verified, .unavailable, .verified, .verified, .verified]
+            sim.boots = [.system, .unknown]
+            sim.markers = [origin, origin, origin, scenario == "sameBoot" ? origin : newBoot]
+            switch scenario {
+            case "ok": sim.suspendAt = "wait"
+            case "locked": sim.boots = [.system, .locked]
+            case "signedIn": sim.boots = [.system, .system]
+            case "noBreak": sim.checks = Array(repeating: .verified, count: 50)
+            case "noReply": sim.restartResult = .uncertain
+            case "refused": sim.restartResult = .denied
+            case "background": sim.suspendAt = "restart"
+            case "revoked": sim.grants = [.allowed, .allowed, .allowed, .denied]
+            default: break
+            }
+            var flow = sim.flow(d)
+            flow.refreshPresence(automatic: true)
+            await until { !flow.busy }
+            precondition(!flow.canRestart && flow.canStartRehearsal)
+            flow.requestRestart(expected: d)
+            precondition(!flow.busy)
+            flow.requestRehearsal(confirmedOnSite: d)
+            flow.requestRehearsal(confirmedOnSite: d)
+            if scenario == "ok" {
+                await until { sim.pending != nil }
+                precondition(flow.stage == .awaitingRestart && !flow.transitionSeen && flow.pending?.acknowledged == true)
+                sim.resume()
+                await until { sim.pending != nil }
+                precondition(flow.stage == .recovering && flow.transitionSeen && flow.pending?.interrupted != nil)
+                sim.suspendAt = ""
+                sim.resume()
+            } else if scenario == "background" {
+                await until { sim.pending != nil }
+                flow.leftApp()
+                sim.resume()
+                await until { !flow.busy }
+                flow.returned()
+            }
+            await until { !flow.busy }
+            precondition(sim.calls.filter { $0 == "approveRehearsal" }.count == 1)
+            precondition(sim.calls.filter { $0 == "restart" }.count == 1 && !sim.calls.contains("send"))
+            precondition(!flow.canRestart && !flow.mayRegister(flow.library.current!))
+            if scenario == "refused" {
+                precondition(flow.pending == nil && flow.restartError != nil)
+                continue
+            }
+            precondition(flow.pending?.isRehearsal == true && !flow.canStartRehearsal && !flow.canUnlock)
+            if scenario == "cold" { flow = sim.flow(flow.library.current!) }
+            flow.reconcile()
+            await until { !flow.busy }
+            let current = flow.library.current!
+            let success = ["ok", "background", "cold"].contains(scenario)
+            precondition(flow.mayRegister(current) == success && !flow.canRestart)
+            if success {
+                precondition(!flow.mayRegister(current, now: Date().addingTimeInterval(1201)))
+                flow.registerDrill(current)
+                precondition(flow.pending == nil && flow.library.current!.readyForRestart)
+                precondition(!flow.canStartRehearsal && flow.library.current?.registeredBoot == newBoot)
+            } else {
+                flow.registerDrill(current)
+                precondition(flow.pending != nil && !flow.library.current!.rehearsed)
+                flow.finishTask()
+                precondition(!flow.canRestart && !flow.library.current!.readyForRestart)
+            }
+            precondition(sim.calls.filter { $0 == "restart" }.count == 1)
+        }
+        print("PASS 现场演练仅发送一次，收到回执后等断开再等上线，前后台和冷启动不重发，核实新启动并确认桌面后才开放日常重启")
+        print("PASS FileVault、提前登录、未断开、回执缺失、原启动未变、拒绝和撤权均不登记")
+    }
+
     static func connectionTestFlow() async {
         let key = Data(repeating: 4, count: 32).base64EncodedString()
         let controller = Data(repeating: 7, count: 32).base64EncodedString()

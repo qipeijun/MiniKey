@@ -23,6 +23,7 @@ import SwiftUI
 
     @State private var actionTab: ActionTab = .restart
     @State private var drill: Device?
+    @State private var onSiteTarget: Device?
     @State private var finish = false
     @State private var showCode = false
     @State private var showDrillSheet = false
@@ -132,27 +133,36 @@ import SwiftUI
             Text(flow.library.current?.pin ?? "")
         }
         .alert(
+            "确认现场重启这台 Mac？",
+            isPresented: Binding(get: { onSiteTarget != nil }, set: { if !$0 { onSiteTarget = nil } }),
+            presenting: onSiteTarget
+        ) { target in
+            Button("我在 Mac 旁，确认重启", role: .destructive) {
+                guard phase == .active else { return }
+                reset()
+                flow.requestRehearsal(confirmedOnSite: target)
+            }
+            Button("取消", role: .cancel) {}
+        } message: { target in
+            Text("\(target.name)（\(target.host)）将真实重启。请保存文稿，确保能在现场解锁文件保险箱。验证身份后，Mac 有约 10 秒可取消。")
+        }
+        .alert(
             "登记已完成的外网演练？",
             isPresented: Binding(get: { drill != nil }, set: { if !$0 { drill = nil } }),
             presenting: drill
         ) { target in
             Button("我已完成外网重启并恢复桌面") {
-                guard flow.mayRegister(target) else { return }
-                var next = target
-                next.registeredBoot = target.recovery == .managed ? flow.confirmedBoot : nil
-                next.observedReturn = target.recovery == .managed ? flow.trialReturn : nil
-                next.drillAt = Date()
-                next.drillRoute = RoutePlanner.select(target)
-                _ = update(next)
+                flow.registerDrill(target)
+                syncDefaultTab(for: flow.library.current)
             }
             Button("尚未验证", role: .cancel) {}
         } message: { target in
             Text(
                 target.recovery == .managed
-                    ? "确认确实重启了这台 Mac，且在无人登录时从外网看到了登录窗口，已亲自登录并操作桌面。网络中断和共享响应本身不能证明这些条件。"
+                    ? "只有全程无需在 Mac 前输入密码，并且已从外网看到登录窗口、远程登录并操作桌面，才可确认。若在现场解锁过，请选「尚未验证」。"
                     : "确认通过独立中转从外网实际完成了重启、解锁和进入桌面。仅当前可达不能证明重启后可恢复。")
         }
-        .alert("结束跟踪并允许新操作？", isPresented: $finish) {
+        .alert(flow.pending?.isRehearsal == true ? "结束演练，不开启日常远程重启？" : "结束跟踪并允许新操作？", isPresented: $finish) {
             Button("已核实结果，结束跟踪") { flow.finishTask() }
             Button("继续保留", role: .cancel) {}
         } message: {
@@ -222,6 +232,10 @@ import SwiftUI
 
                         if d.valid {
                             coreArea(d).id("unlock")
+                            if flow.pending?.isRehearsal == true && (d.identityBlocked == true || flow.evidence == .receiverChanged) {
+                                Button("结束演练", role: .destructive) { finish = true }
+                                    .disabled(flow.busy)
+                            }
 
                             if flow.pending == nil && d.identityBlocked != true
                                 && flow.evidence != .receiverChanged
@@ -316,7 +330,12 @@ import SwiftUI
         return VStack(alignment: .leading, spacing: 14) {
             if d.hasReceiver {
                 HStack {
-                    if !d.readyForRestart {
+                    if flow.pending?.isRehearsal == true {
+                        Text(flow.pending?.rehearsalFailure == nil ? "现场重启演练 · 日常重启待验证" : "演练未通过 · 日常重启未开启")
+                    } else if d.directTailscale && d.recovery == .managed && !d.needsConnectionTest
+                        && !d.rehearsed && flow.online() && flow.permission == .allowed {
+                        Text("已配对 · 待现场演练")
+                    } else if !d.readyForRestart {
                         Text(flow.permission == .denied ? "配对已撤销" :
                             (flow.online() && flow.permission == .allowed ? "已配对 · 远程重启未开启" : "未开启远程重启"))
                     } else {
@@ -534,6 +553,7 @@ import SwiftUI
         switch flow.stage {
         case .checking: return "检查中"
         case .restarting: return "发送重启"
+        case .awaitingRestart: return flow.pending == nil ? "等待手动操作" : "等待重启"
         case .recovering: return "等待上线"
         case .authorizing: return "等待确认"
         case .sending: return "提交中"
@@ -579,6 +599,7 @@ import SwiftUI
                 focused: $focused,
                 onUnlock: start(quick:),
                 onOpenDesktop: { openDesktop(d) },
+                onRegisterDrill: { drill = d },
                 onRequestFinish: { finish = true }
             )
         } else if flow.busy {
@@ -661,7 +682,7 @@ import SwiftUI
                     }
                 }
                 Spacer()
-                if flow.stage != .waiting {
+                if flow.stage != .waiting && flow.stage != .awaitingRestart {
                     ProgressView().controlSize(.regular)
                 }
             }
@@ -773,7 +794,14 @@ import SwiftUI
             }
 
             if flow.online() && flow.permission == .allowed {
-                if Vault.supported {
+                if Vault.supported && d.connectionTestedAt != nil {
+                    Button("重新测试连接 · 不重启", systemImage: "checkmark.message") {
+                        guard phase == .active else { return }
+                        reset()
+                        flow.testConnection(expected: d)
+                    }
+                    .disabled(!flow.canTestConnection)
+                } else if Vault.supported {
                     PrimaryActionButton(title: "测试连接 · 不重启", systemImage: "checkmark.message",
                         disabled: !flow.canTestConnection) {
                         guard phase == .active else { return }
@@ -816,9 +844,21 @@ import SwiftUI
                     Text(d.rehearsed ? "已登记恢复演练，请重新测试连接。" : "直连重启前，先测试连接，再验证重启后能恢复桌面。")
                         .font(.caption).foregroundStyle(.secondary)
                 } else if !d.rehearsed {
-                    Text("连接已验证。还需在现场确认重启后可以重新连接，远程重启暂未开启。")
-                        .font(.callout)
-                    Button("查看恢复演练", systemImage: "checklist") { showDrillSheet = true }
+                    if !d.watch {
+                        Text("请在设备设置开启「检查屏幕共享是否启动」。").font(.callout)
+                        Button("打开设备设置") { openImportInEditor = false; draft = d }
+                    } else if flow.online() && flow.permission == .allowed {
+                        Divider()
+                        Text("首次重启，请留在 Mac 旁").font(.headline)
+                        Text("请先保存文稿，用蜂窝网络连接 Tailscale。演练会真的重启 Mac，可能需要你在现场解锁。")
+                            .font(.callout).foregroundStyle(.secondary)
+                        PrimaryActionButton(title: "现场重启演练", systemImage: "arrow.clockwise",
+                            role: .destructive, disabled: !flow.canStartRehearsal || !Vault.supported) {
+                            onSiteTarget = d
+                        }
+                        Button("用 Mac 菜单手动演练", systemImage: "eye") { showDrillSheet = true }
+                            .font(.caption)
+                    }
                 }
             }
         }
@@ -1178,6 +1218,7 @@ import SwiftUI
         switch flow.stage {
         case .checking: return "正在检查目标 Mac"
         case .restarting: return "正在发送重启请求"
+        case .awaitingRestart: return flow.pending == nil ? "请在 Mac 上手动重启" : "等待 Mac 开始重启"
         case .recovering: return "等待目标重新上线"
         case .authorizing: return "目标可达，等待本机确认"
         case .sending: return "正在提交，请勿重复操作"

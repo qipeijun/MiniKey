@@ -77,6 +77,12 @@ import SwiftUI
         return key.publicKey.rawRepresentation.base64EncodedString()
     }
     static func approve(_ d: Device, operation: ReceiverOperation, context: LAContext) async throws {
+        let reason: String
+        switch operation {
+        case .test: reason = "测试与 \(d.name) 的连接，不会重启或解锁。"
+        case .rehearsal: reason = "现场演练将立即请求重启 \(d.name)。请留在 Mac 旁，必要时手动解锁。"
+        case .restart: reason = "确认现在重启 \(d.name) · \(d.endpoint)。不会自动提交磁盘密码。"
+        }
         context.localizedFallbackTitle = ""
         context.touchIDAuthenticationAllowableReuseDuration = 0
         guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) else {
@@ -85,7 +91,7 @@ import SwiftUI
         do {
             guard try await context.evaluatePolicy(
                 .deviceOwnerAuthenticationWithBiometrics,
-                localizedReason: operation == .test ? "测试与 \(d.name) 的连接，不会重启或解锁。" : "确认现在重启 \(d.name) · \(d.endpoint)。不会自动提交磁盘密码。")
+                localizedReason: reason)
             else { throw AccessFailure.cancelled }
         } catch let error as LAError {
             switch error.code {

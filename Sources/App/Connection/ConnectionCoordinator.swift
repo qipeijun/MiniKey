@@ -65,7 +65,9 @@ enum AccessFailure: Error {
         case saving
         /// 重启请求正在发送，等待接收端回执。
         case restarting
-        /// 跟踪目标断开、上线和桌面恢复。
+        /// 原连接尚未断开，等待用户在 Mac 上操作或等待已下发的请求执行。
+        case awaitingRestart
+        /// 等待目标重新上线和桌面恢复。
         case recovering
     }
     private(set) var stage: Stage = .idle
@@ -259,15 +261,46 @@ enum AccessFailure: Error {
         return true
     }
     func mayRegister(_ d: Device, now: Date = Date()) -> Bool {
-        guard d == library.current, stage == .idle, pending == nil, evidence == .system,
+        guard d == library.current, stage == .idle, evidence == .system,
             d.identityBlocked != true, d.hasReceiver, d.recovery != .untested
         else { return false }
+        if let pending {
+            guard pending.isRehearsal, pending.acknowledged, pending.rehearsalFailure == nil,
+                pending.interrupted != nil, pending.returned == trialReturn, pending.origin == originalBoot,
+                pending.route == RoutePlanner.select(d), permission == .allowed, online(at: now),
+                !d.needsConnectionTest, d.recovery == .managed else { return false }
+        }
         if d.recovery != .managed { return true }
         guard let confirmedBoot, confirmedBoot.count == 32, let originalBoot,
             confirmedBoot != originalBoot,
             let t = trialReturn, now >= t, now.timeIntervalSince(t) < 1200, d.watch
         else { return false }
         return true
+    }
+
+    /// 用户确认已从外网登录桌面后再登记。保存失败时保留演练记录，不提前开放日常重启。
+    func registerDrill(_ d: Device) {
+        guard mayRegister(d) else {
+            note = "登记条件已变化，请重新核实 Mac 状态。"
+            return
+        }
+        var verified = d
+        verified.registeredBoot = d.recovery == .managed ? confirmedBoot : nil
+        verified.observedReturn = d.recovery == .managed ? trialReturn : nil
+        verified.drillAt = Date()
+        verified.drillRoute = RoutePlanner.select(d)
+        var next = library
+        next.put(verified)
+        guard services.persist(next) else {
+            note = "演练结果保存失败，请重试。"
+            return
+        }
+        if pending != nil && !updateTask(nil) { return }
+        library = next
+        originalBoot = nil
+        trialReturn = nil
+        confirmedBoot = nil
+        note = "已登记恢复演练。每次远程重启仍需单独确认。"
     }
     private let journal: RecoveryJournal
     var canRestart: Bool {
@@ -282,8 +315,14 @@ enum AccessFailure: Error {
         return stage == .idle && d.valid && d.hasReceiver && pending == nil && !coolingDown
             && d.identityBlocked != true && evidence != .receiverChanged && online() && permission == .allowed
     }
+    /// 只供用户在现场确认后的首次直连演练使用，日常重启仍单独判断。
+    var canStartRehearsal: Bool {
+        guard let d = library.current else { return false }
+        return d.directTailscale && d.recovery == .managed && !d.rehearsed && d.watch
+            && !d.needsConnectionTest && journal.readable && canTestConnection
+    }
     var canUnlock: Bool {
-        pending?.action != .unlock && journal.readable && evidence != .receiverChanged
+        pending?.action != .unlock && pending?.isRehearsal != true && journal.readable && evidence != .receiverChanged
     }
     private var needsManual = Set<UUID>()
     var manualOnly: Bool { library.current.map { needsManual.contains($0.id) } ?? false }
@@ -362,7 +401,7 @@ enum AccessFailure: Error {
             testingConnection = false
             testFailure = "连接测试已中断，未请求重启。请保持归航在前台再试。"
         }
-        let tracking = stage == .recovering
+        let tracking = stage == .recovering || stage == .awaitingRestart
         request = UUID()
         worker?.cancel()
         timer?.cancel()
@@ -382,7 +421,7 @@ enum AccessFailure: Error {
             away = true
             return
         }
-        if stage == .recovering {
+        if stage == .recovering || (stage == .awaitingRestart && pending != nil) {
             let id = library.current?.id
             cancel()
             resumeCheck = id
@@ -685,6 +724,10 @@ enum AccessFailure: Error {
             d.identityBlocked != true, let ticket = pending,
             ticket.route == RoutePlanner.select(d), let old = ticket.origin, old.count == 32
         else { return }
+        if ticket.isRehearsal {
+            inspect(wait: true)
+            return
+        }
         let token = UUID()
         request = token
         snapshot = d
@@ -808,6 +851,10 @@ enum AccessFailure: Error {
     func inspect(wait: Bool = false) {
         guard stage == .idle, let d = library.current, d.valid, d.identityBlocked != true,
             wait || !coolingDown else { return }
+        if let ticket = pending, ticket.isRehearsal {
+            resumeRehearsal(d, ticket)
+            return
+        }
         if !wait { throttle() }
         let token = UUID()
         resetDesktop()
@@ -943,8 +990,7 @@ enum AccessFailure: Error {
         note = boot == .locked ? "已进入 FileVault，请重新确认解锁。" : "没有观察到重启过程。请检查是否取消或有未保存文稿。"
     }
 
-    // A rehearsal observes an external restart and cannot reach receiverApproval,
-    // submit or restart. Never treat a TCP interruption as proof of a reboot.
+    // 观察模式仅跟踪用户在 Mac 菜单中手动发起的重启，绝不下发命令。
     func rehearse() {
         guard stage == .idle, pending == nil, let d = library.current, d.valid, d.watch,
             d.hasReceiver, d.recovery == .managed, !d.needsConnectionTest, d.identityBlocked != true
@@ -962,7 +1008,7 @@ enum AccessFailure: Error {
         monitor.stop(clear: true)
         evidence = nil
         checkedAt = nil
-        stage = .recovering
+        stage = .checking
         note = "正在核验演练起点，请先不要重启。"
         worker = Task {
             let v = await services.verify(d)
@@ -992,19 +1038,111 @@ enum AccessFailure: Error {
             await waitForDesktop(token, d, trial: true, interrupted: false)
         }
     }
+
+    /// 演练进度跨前后台和冷启动恢复。此处只观察或复核，不调用重启接口。
+    private func resumeRehearsal(_ d: Device, _ ticket: RecoveryRecord) {
+        if let failure = ticket.rehearsalFailure { note = failure; return }
+        guard let origin = ticket.origin, origin.count == 32, ticket.route == RoutePlanner.select(d),
+            d.recovery == .managed, d.directTailscale, !d.needsConnectionTest else {
+            failRehearsal("设备或连接方式已改变，不能登记本次演练。")
+            return
+        }
+        originalBoot = origin
+        trialReturn = ticket.returned
+        confirmedBoot = nil
+        let token = UUID()
+        request = token
+        snapshot = d
+        paused = false
+        if let returned = ticket.returned {
+            guard (0..<1200).contains(Date().timeIntervalSince(returned)) else {
+                failRehearsal("本次演练已超过 20 分钟，未开启日常远程重启。")
+                return
+            }
+            stage = .checking
+            note = "正在核对新启动、配对权限和屏幕共享"
+            worker = Task {
+                defer { if request == token { stage = .idle; throttle() } }
+                let check = await services.verify(d)
+                guard current(token), accept(check, d) else { return }
+                let marker = await services.bootMarker(d)
+                guard current(token) else { return }
+                guard let marker, marker.count == 32 else {
+                    note = "请从外网登录桌面，等 Mac 上的归航恢复接收后再核实。"
+                    return
+                }
+                guard marker != origin else {
+                    failRehearsal("启动标识没有变化，网络重连不能证明 Mac 已重启。")
+                    return
+                }
+                let grant = await services.permission(d)
+                guard current(token) else { return }
+                permission = grant
+                guard grant == .allowed else {
+                    if grant == .changed { _ = noteEvidence(.receiverChanged) }
+                    note = "未确认原配对权限，请在 Mac 检查接收和可信设备。"
+                    return
+                }
+                let ready = await services.screen(d.endpoint)
+                guard current(token) else { return }
+                guard ready else { note = "屏幕共享尚未恢复，请稍后重试。"; return }
+                guard ticket.acknowledged else {
+                    failRehearsal("未收到 Mac 的重启回执，无法登记本次演练。")
+                    return
+                }
+                desktopEndpoint = d.endpoint
+                desktopChecked = Date()
+                evidence = .system
+                checkedAt = Date()
+                confirmedBoot = marker
+                note = "已核实 Mac 重新启动。请确认全程无需现场解锁，并且能从外网操作桌面。"
+            }
+        } else {
+            guard (0..<240).contains(Date().timeIntervalSince(ticket.started)) else {
+                failRehearsal("未在观察期间确认登录前的屏幕共享。请在 Mac 上核实，应用不会重发。")
+                return
+            }
+            stage = ticket.interrupted == nil ? .awaitingRestart : .recovering
+            worker = Task {
+                await waitForDesktop(token, d, trial: true, interrupted: ticket.interrupted != nil)
+            }
+        }
+    }
+
+    private func failRehearsal(_ reason: String) {
+        guard var ticket = pending, ticket.isRehearsal else { return }
+        confirmedBoot = nil
+        trialReturn = nil
+        ticket.rehearsalFailure = reason
+        if updateTask(ticket) { note = reason }
+    }
+
     private func waitForDesktop(_ token: UUID, _ d: Device, trial: Bool, interrupted: Bool) async {
         let sameRoute = pending?.route == RoutePlanner.select(d)
-        var down = interrupted || (!trial && sameRoute && pending?.interrupted != nil)
+        let guided = pending?.isRehearsal == true
+        var down = interrupted || (sameRoute && pending?.interrupted != nil)
+        defer {
+            if guided, request == token, stage == .idle, pending?.returned == nil {
+                failRehearsal(note)
+            }
+        }
         var sawSSH = false
         var checkedStage = false
         let end = ContinuousClock.now.advanced(by: .seconds(240))
         for i in 1...48 {
             guard current(token) else { return }
             if ContinuousClock.now >= end { break }
-            note =
-                down
-                ? "已观察到断开，等待原主机与屏幕共享恢复 · \(i)/48"
-                : (trial ? "现在请在现场从系统菜单重启。保持归航前台，先不要登录。" : "等待原连接断开 · \(i)/48")
+            if guided, let start = pending?.started, Date().timeIntervalSince(start) >= 240 { break }
+            stage = down ? .recovering : .awaitingRestart
+            if down {
+                note = "已观察到断开，等待原主机与屏幕共享恢复 · \(i)/48"
+            } else if trial && !guided {
+                note = "仅观察，手机未发送重启。请在 Mac 上从苹果菜单手动重启，先不要登录。"
+            } else if pending?.acknowledged == true {
+                note = "Mac 已接收，正在等待原连接断开 · \(i)/48。请留意取消倒计时和未保存的文稿。"
+            } else {
+                note = "未收到回执，正在等待原连接断开 · \(i)/48。不会重复发送。"
+            }
             await services.rest()
             guard current(token) else { return }
             if ContinuousClock.now >= end { break }
@@ -1013,14 +1151,13 @@ enum AccessFailure: Error {
             if check == .unavailable {
                 down = true
                 transitionSeen = true
-                if !trial, sameRoute, var r = pending, r.interrupted == nil {
+                if sameRoute, var r = pending, r.interrupted == nil {
                     r.interrupted = Date()
-                    _ = updateTask(r)
+                    if !updateTask(r) && guided { stage = .idle; return }
                 }
-                if !checkedStage {
-                    evidence = .down
-                    checkedAt = Date()
-                }
+                evidence = .down
+                checkedAt = Date()
+                checkedStage = false
                 continue
             }
             guard check == .verified else {
@@ -1029,7 +1166,10 @@ enum AccessFailure: Error {
             }
             guard down else { continue }
             sawSSH = true
-            if !checkedStage {
+            let ready = await services.screen(d.endpoint)
+            guard current(token) else { return }
+            // 共享较晚才就绪时重新核对登录阶段，不能把已经登录后的网络当成登录前可用。
+            if !checkedStage || (trial && ready) {
                 let boot = await services.evidence(d)
                 guard current(token) else { return }
                 if boot == .down { continue }
@@ -1046,8 +1186,6 @@ enum AccessFailure: Error {
                     return
                 }
             }
-            let ready = await services.screen(d.endpoint)
-            guard current(token) else { return }
             if !ready { continue }
             let finalCheck = await services.verify(d)
             guard current(token) else { return }
@@ -1057,6 +1195,15 @@ enum AccessFailure: Error {
             desktopEndpoint = d.endpoint
             desktopChecked = now
             if trial {
+                if guided, var ticket = pending {
+                    guard ticket.interrupted != nil, ticket.acknowledged else {
+                        note = "重启回执或断开记录缺失，无法登记本次演练。请在 Mac 上核实。"
+                        stage = .idle
+                        return
+                    }
+                    ticket.returned = now
+                    guard updateTask(ticket) else { stage = .idle; return }
+                }
                 trialReturn = now
             } else if sameRoute, var r = pending, r.interrupted != nil, r.returned == nil,
                 evidence != .system
@@ -1067,15 +1214,15 @@ enum AccessFailure: Error {
             stage = .idle
             note =
                 trial
-                ? "主机和屏幕共享已恢复。请从外网实际登录桌面，等待接收恢复，再点「仅检查状态」并登记。"
+                ? "已检测到屏幕共享。请从外网登录桌面，等待归航恢复接收，再核实重启结果。"
                 : "原主机与屏幕共享已恢复。请打开桌面并登录，单独确认 UU。"
             return
         }
         stage = .idle
         note =
             !down
-            ? "未观察到连接断开，无法确认重启。请检查文稿和权限。"
-            : (sawSSH ? "主机曾恢复，但未确认屏幕共享可用。请核实系统与共享设置。" : "目标尚未返回。请检查登录前组网与认证重启准备状态。")
+            ? "未观察到断开。请在 Mac 旁检查倒计时是否已取消、是否有未保存的文稿或系统提示。"
+            : (sawSSH ? "主机曾恢复，但未确认屏幕共享可用。请核实系统与共享设置。" : "Mac 尚未返回。请在现场查看是否停在文件保险箱解锁界面，或登录前 Tailscale 不可用。")
     }
 
     /// 只允许发送测试请求。测试不会创建恢复记录、排队重启或提交磁盘密码。
@@ -1168,7 +1315,21 @@ enum AccessFailure: Error {
     }
 
     func requestRestart(expected: Device) {
-        guard canRestart, let d = library.current, d == expected else { return }
+        guard canRestart else { return }
+        sendRestart(expected: expected, rehearsal: false)
+    }
+
+    /// 仅由现场风险确认弹窗调用，不能从恢复、刷新或重试逻辑自动发起。
+    func requestRehearsal(confirmedOnSite expected: Device) {
+        guard canStartRehearsal, library.current == expected else {
+            if !busy && pending == nil { restartError = "未发出演练请求。请重新检查在线状态和配对权限。" }
+            return
+        }
+        sendRestart(expected: expected, rehearsal: true)
+    }
+
+    private func sendRestart(expected: Device, rehearsal: Bool) {
+        guard let d = library.current, d == expected else { return }
         let token = UUID()
         resetDesktop()
         request = token
@@ -1239,9 +1400,9 @@ enum AccessFailure: Error {
                 trialReturn = nil
             }
             stage = .authorizing
-            note = "请在本机确认重启，尚未发送请求。"
+            note = rehearsal ? "请确认现场重启演练，尚未发送请求。" : "请在本机确认重启，尚未发送请求。"
             do {
-                var key = try await services.receiverApproval(d, .restart)
+                var key = try await services.receiverApproval(d, rehearsal ? .rehearsal : .restart)
                 defer { key.resetBytes(in: 0..<key.count) }
                 guard current(token) else { return }
                 services.invalidate()
@@ -1271,12 +1432,16 @@ enum AccessFailure: Error {
                 guard updateTask(
                         RecoveryRecord(
                             action: .restart, started: Date(), route: RoutePlanner.select(d),
-                            origin: marker))
+                            origin: marker, rehearsal: rehearsal ? true : nil))
                 else {
                     stopRestart("未发送重启请求。" + note)
                     return
                 }
                 restartInProgress = false
+                if rehearsal {
+                    originalBoot = marker
+                    confirmedBoot = nil
+                }
                 stage = .restarting
                 note = "正在发送重启请求，等待 Mac 确认。"
                 evidence = nil
@@ -1308,14 +1473,14 @@ enum AccessFailure: Error {
                     resumeCheck = d.id
                     return
                 }
-                stage = .recovering
+                stage = d.recovery == .managed ? .awaitingRestart : .recovering
                 note = result == .accepted
                     ? "Mac 已接收请求，等待重启并重新上线。"
                     : "尚未收到回执，正在核实设备状态，不会重复发送。"
                 let tracked = snapshot ?? d
                 worker = Task {
                     if tracked.recovery == .managed {
-                        await waitForDesktop(token, tracked, trial: false, interrupted: false)
+                        await waitForDesktop(token, tracked, trial: rehearsal, interrupted: false)
                     } else {
                         await follow(token, tracked, wait: true, afterRestart: true)
                     }
