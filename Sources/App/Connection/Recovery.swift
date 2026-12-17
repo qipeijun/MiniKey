@@ -52,6 +52,26 @@ enum RestartResult: Int32, Sendable {
     case accepted, changed, uncertain, denied
 }
 
+/// 从面板可见时开始计时。进度环连续消退，数字向上取整，唤醒延迟不累加。
+struct RestartCountdown: Sendable {
+    static let seconds = 10
+    let deadline: ContinuousClock.Instant
+
+    init(start: ContinuousClock.Instant) {
+        deadline = start.advanced(by: .seconds(Self.seconds))
+    }
+
+    func reading(at now: ContinuousClock.Instant) -> (seconds: Int, fraction: Double) {
+        let total = Double(Self.seconds)
+        let remaining = min(total, max(0, now.duration(to: deadline) / .seconds(1)))
+        return (Int(remaining.rounded(.up)), remaining / total)
+    }
+
+    func nextTick(after seconds: Int) -> ContinuousClock.Instant {
+        deadline.advanced(by: .seconds(1 - seconds))
+    }
+}
+
 struct RecoveryRecord: Codable, Equatable, Sendable {
     enum Action: String, Codable, Sendable { case restart, unlock }
     let action: Action
@@ -70,10 +90,17 @@ struct RecoveryRecord: Codable, Equatable, Sendable {
     var rehearsal: Bool?
     /// 已明确无法验证登录前恢复时，重开应用也不能补记成功。
     var rehearsalFailure: String?
+    /// 用户报告曾在现场输入密码。即使稍后连回，也只能完成现场恢复。
+    var assisted: Bool?
+    /// 仅记录原配对接收端已进入新启动的核验时间，不代表现在在线或登录前可达。
+    var restartVerifiedAt: Date?
     var isRehearsal: Bool { action == .restart && rehearsal == true }
     var headline: String {
         switch action {
-        case .restart: return acknowledged ? "已接收重启请求，执行结果待确认" : "重启请求待核实，不会再发"
+        case .restart:
+            if restartVerifiedAt != nil { return "已核实 Mac 重启" }
+            if isRehearsal && acknowledged { return "Mac 已接收重启请求" }
+            return acknowledged ? "已接收重启请求，执行结果待确认" : "重启请求待核实，不会再发"
         case .unlock: return receipt.flatMap(Outcome.init(rawValue:))?.text.0 ?? "上次解锁结果待核实，不会再发"
         }
     }
@@ -332,6 +359,7 @@ struct PairingInvite: Codable {
             d.drillRoute = nil
             d.registeredBoot = nil
             d.observedReturn = nil
+            d.lastAssistedRestart = nil
             d.connectionTestedAt = nil
         }
         d.mode = mode

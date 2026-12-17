@@ -453,18 +453,26 @@ import SwiftUI
             alert.level = .floating
             alert.hidesOnDeactivate = false
             alert.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-            if #available(macOS 26.0, *) {
-                alert.isOpaque = false
-                alert.backgroundColor = .clear
+            countdown = RestartCountdown.seconds
+            let cancel: () -> Void = { [weak self] in
+                guard let self, self.generation == stamp else { return }
+                self.cancelRequest()
             }
-            alert.contentView = NSHostingView(rootView: Countdown(service: self))
+            let content = NSHostingView(rootView: Countdown(timer: nil, cancel: cancel))
+            alert.contentView = content
             panel = alert
             alert.center()
             alert.orderFrontRegardless()
-            for i in (1...10).reversed() {
-                countdown = i
-                status = "配对设备已确认 · 还有 \(i) 秒"
-                do { try await Task.sleep(for: .seconds(1)) } catch { return false }
+            // 先完整呈现 10 秒，再开始计时。显示和请求共用同一个单调时钟。
+            let timer = RestartCountdown(start: .now)
+            content.rootView = Countdown(timer: timer, cancel: cancel)
+            while generation == stamp && !Task.isCancelled {
+                let remaining = timer.reading(at: .now).seconds
+                guard remaining > 0 else { break }
+                countdown = remaining
+                status = "配对设备已确认 · 还有 \(remaining) 秒"
+                do { try await Task.sleep(until: timer.nextTick(after: remaining), clock: .continuous) }
+                catch { return false }
             }
             guard generation == stamp, !Task.isCancelled else { return false }
             panel?.orderOut(nil)
@@ -480,63 +488,69 @@ import SwiftUI
         }
     }
 
-    /// 10 秒远程重启环形倒计时浮窗（支持点击或按 Esc 立即取消）。
-    @MainActor private struct Countdown: View {
-        @ObservedObject var service: ReceiverService
+    /// 浮窗只有表盘按帧刷新，取消按钮和提示保持原位。
+    @MainActor struct Countdown: View {
+        let timer: RestartCountdown?
+        let cancel: () -> Void
+        @Environment(\.colorScheme) private var scheme
 
-        private var progress: CGFloat {
-            CGFloat(max(0, min(10, service.countdown))) / 10.0
+        private var ink: Color { scheme == .dark ? .white : Color(white: 0.12) }
+        private var accent: Color {
+            scheme == .dark ? Color(red: 0.24, green: 0.79, blue: 0.8) : Color(red: 0.03, green: 0.43, blue: 0.46)
         }
 
-        private var ringColor: Color {
-            service.countdown <= 3 ? .red : (service.countdown <= 6 ? .orange : MKTheme.brand)
+        private func ringColor(for seconds: Int) -> Color {
+            if seconds <= 3 { return Color(red: 0.94, green: 0.27, blue: 0.24) }
+            if seconds <= 6 { return Color(red: 0.92, green: 0.54, blue: 0.08) }
+            return accent
         }
 
         var body: some View {
-            HStack(spacing: 18) {
-                ZStack {
-                    Circle()
-                        .stroke(ringColor.opacity(0.18), lineWidth: 7)
-                    Circle()
-                        .trim(from: 0, to: progress)
-                        .stroke(ringColor, style: StrokeStyle(lineWidth: 7, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                        .animation(.linear(duration: 0.9), value: service.countdown)
-                    Text("\(service.countdown)")
-                        .font(.system(size: 28, weight: .bold, design: .rounded).monospacedDigit())
-                        .contentTransition(.numericText())
-                        .foregroundStyle(ringColor)
-                }
-                .frame(width: 72, height: 72)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("配对设备请求重启这台 Mac")
-                        .font(.headline)
-                    Text("将在 \(service.countdown) 秒后请求系统正常重启。未保存的文稿可能阻止重启。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button("取消本次重启", role: .destructive) {
-                        service.cancelRequest()
+            HStack(spacing: 20) {
+                TimelineView(.animation(minimumInterval: 1.0 / 30)) { _ in
+                    let reading = timer?.reading(at: .now) ?? (seconds: RestartCountdown.seconds, fraction: 1)
+                    ZStack {
+                        Circle().strokeBorder(ink.opacity(0.12), lineWidth: 6)
+                        Circle().inset(by: 3)
+                            .trim(from: 0, to: reading.fraction)
+                            .stroke(ringColor(for: reading.seconds), style: StrokeStyle(lineWidth: 6, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                        VStack(spacing: 0) {
+                            Text(verbatim: String(reading.seconds))
+                                .font(.system(size: 30, weight: .semibold, design: .rounded).monospacedDigit())
+                            Text("秒").font(.caption).foregroundStyle(ink.opacity(0.72))
+                        }
+                        .fixedSize()
                     }
-                    .mkGlassButtonStyle(prominent: true, tint: .red)
-                    .controlSize(.regular)
+                    .transaction { $0.animation = nil }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("距离重启还有 \(reading.seconds) 秒")
+                }
+                .frame(width: 88, height: 88)
+
+                VStack(alignment: .leading, spacing: 9) {
+                    Text("这台 Mac 即将重启").font(.title3.weight(.semibold))
+                    Text("已配对的设备发起了重启。未保存的文稿可能会阻止重启。")
+                        .font(.callout)
+                        .foregroundStyle(ink.opacity(0.76))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(action: cancel) {
+                        Text("取消本次重启")
+                            .font(.body.weight(.semibold))
+                            .padding(.horizontal, 16).frame(height: 32)
+                            .foregroundStyle(scheme == .dark ? Color.black : Color.white)
+                            .background(accent, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
                     .keyboardShortcut(.cancelAction)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(20)
             .frame(width: 396, height: 162)
-            .modifier(CountdownGlassBackground())
-        }
-    }
-
-    private struct CountdownGlassBackground: ViewModifier {
-        func body(content: Content) -> some View {
-            if #available(macOS 26.0, *) {
-                content.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            } else {
-                content.background(.ultraThickMaterial)
-            }
+            .foregroundStyle(ink)
+            .background(Color(white: scheme == .dark ? 0.16 : 0.98))
         }
     }
 

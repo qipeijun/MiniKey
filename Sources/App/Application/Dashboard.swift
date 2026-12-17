@@ -163,7 +163,7 @@ import SwiftUI
                     : "确认通过独立中转从外网实际完成了重启、解锁和进入桌面。仅当前可达不能证明重启后可恢复。")
         }
         .alert(flow.pending?.isRehearsal == true ? "结束演练，不开启日常远程重启？" : "结束跟踪并允许新操作？", isPresented: $finish) {
-            Button("已核实结果，结束跟踪") { flow.finishTask() }
+            Button(flow.pending?.isRehearsal == true ? "结束演练" : "已核实结果，结束跟踪") { flow.finishTask() }
             Button("继续保留", role: .cancel) {}
         } message: {
             Text("仅清除本机未决记录，不能撤回已经提交的操作。请先在目标端核实结果，避免重复操作。")
@@ -178,7 +178,8 @@ import SwiftUI
             if phase == .active { refreshCurrentDevice() }
         }
         .onChange(of: flow.statusExpired) { _, expired in
-            guard expired, phase == .active, actionTab == .restart || flow.library.current?.hasReceiver == true, flow.pending == nil,
+            guard expired, phase == .active, actionTab == .restart || flow.library.current?.hasReceiver == true,
+                flow.pending == nil || flow.pending?.rehearsalFailure != nil,
                 password.isEmpty, !focused, !showDrillSheet, !showHelp, !showUpdate,
                 !showCode, !review, removal == nil, !finish, flow.outcome == nil else { return }
             refreshCurrentDevice()
@@ -331,7 +332,9 @@ import SwiftUI
             if d.hasReceiver {
                 HStack {
                     if flow.pending?.isRehearsal == true {
-                        Text(flow.pending?.rehearsalFailure == nil ? "现场重启演练 · 日常重启待验证" : "演练未通过 · 日常重启未开启")
+                        Text(flow.pending?.rehearsalFailure == nil ? "现场重启演练 · 日常重启待验证" : "日常远程重启未开启")
+                    } else if d.lastAssistedRestart != nil && !d.readyForRestart && flow.permission == .allowed {
+                        Text("上次需现场解锁 · 日常重启未开启")
                     } else if d.directTailscale && d.recovery == .managed && !d.needsConnectionTest
                         && !d.rehearsed && flow.online() && flow.permission == .allowed {
                         Text("已配对 · 待现场演练")
@@ -575,7 +578,10 @@ import SwiftUI
         switch d.recovery {
         case .untested: return "仅检查与解锁"
         case .gateway: return d.rehearsed ? "局域网或子网路由 · 已演练" : "局域网或子网路由 · 未演练"
-        case .managed: return d.rehearsed ? "单机模式 · 已演练" : "单机模式 · 未演练"
+        case .managed:
+            if d.rehearsed { return "单机模式 · 已演练" }
+            if d.lastAssistedRestart != nil || flow.pending?.assisted == true { return "单机模式 · 需现场解锁" }
+            return flow.pending?.isRehearsal == true ? "单机模式" : "单机模式 · 未演练"
         }
     }
 
@@ -849,19 +855,33 @@ import SwiftUI
                         Button("打开设备设置") { openImportInEditor = false; draft = d }
                     } else if flow.online() && flow.permission == .allowed {
                         Divider()
-                        Text("首次重启，请留在 Mac 旁").font(.headline)
-                        Text("请先保存文稿，用蜂窝网络连接 Tailscale。演练会真的重启 Mac，可能需要你在现场解锁。")
-                            .font(.callout).foregroundStyle(.secondary)
-                        PrimaryActionButton(title: "现场重启演练", systemImage: "arrow.clockwise",
-                            role: .destructive, disabled: !flow.canStartRehearsal || !Vault.supported) {
-                            onSiteTarget = d
+                        if let verified = d.lastAssistedRestart {
+                            Label("上次重启已核实 · " + verified.formatted(date: .abbreviated, time: .shortened),
+                                systemImage: "checkmark.circle.fill").font(.subheadline.weight(.semibold))
+                            Text("这台 Mac 登录后才恢复连接。只有这一台设备时，请保留现场协助。登录时自动启动应用无法在登录前连上 Tailscale。")
+                                .font(.callout).foregroundStyle(.secondary)
+                            DisclosureGroup("已解决登录前联网和解锁问题，再次演练") {
+                                rehearsalActions(d)
+                            }
+                        } else {
+                            Text("首次重启，请留在 Mac 旁").font(.headline)
+                            rehearsalActions(d)
                         }
-                        Button("用 Mac 菜单手动演练", systemImage: "eye") { showDrillSheet = true }
-                            .font(.caption)
                     }
                 }
             }
         }
+    }
+
+    @ViewBuilder private func rehearsalActions(_ d: Device) -> some View {
+        Text("保存文稿，用蜂窝网络连接 Tailscale。演练会真的重启 Mac。如果需要现场输入密码，日常远程重启会保持关闭。")
+            .font(.callout).foregroundStyle(.secondary)
+        PrimaryActionButton(title: "现场重启演练", systemImage: "arrow.clockwise",
+            role: .destructive, disabled: !flow.canStartRehearsal || !Vault.supported) {
+            onSiteTarget = d
+        }
+        Button("用 Mac 菜单手动演练", systemImage: "eye") { showDrillSheet = true }
+            .font(.caption)
     }
 
     private func latestNotice(_ d: Device) -> (title: String, detail: String?, tone: MKStatusTone)? {
@@ -1307,6 +1327,7 @@ import SwiftUI
             }
             if !old.samePlan(d) || old.controllerKey != d.controllerKey {
                 d.connectionTestedAt = nil
+                d.lastAssistedRestart = nil
                 d.registeredBoot = nil
                 d.observedReturn = nil
                 d.drillAt = nil

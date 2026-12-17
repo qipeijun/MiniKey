@@ -25,23 +25,35 @@ import SwiftUI
             SurfaceCard(spacing: 16) {
                 header(pending)
 
-                if let failure = pending.rehearsalFailure {
-                    banner(failure, tone: .warning)
-                } else if !flow.note.isEmpty && flow.stage != .restarting && flow.stage != .sending {
+                if !flow.note.isEmpty && flow.stage != .restarting && flow.stage != .sending {
                     banner(flow.note, tone: noteTone)
+                } else if let failure = pending.rehearsalFailure {
+                    banner(failure, tone: .warning)
                 }
 
                 VStack(alignment: .leading, spacing: 0) {
                     step1Request(pending)
-                    if flow.stage != .restarting && flow.stage != .sending && pending.rehearsalFailure == nil {
+                    if pending.rehearsalFailure != nil {
+                        lateRecovery(pending)
+                    } else if flow.stage != .restarting && flow.stage != .sending {
                         step2OnlineOrUnlock(pending)
-                        step3Desktop(pending)
+                        if !pending.isRehearsal || pending.returned != nil {
+                            step3Desktop(pending)
+                        }
                         if pending.isRehearsal {
                             rehearsalConfirmation(pending)
                         } else {
                             step4Verify(pending)
                         }
                     }
+                }
+
+                if flow.canReportLocalUnlock {
+                    Button("我已在 Mac 上输入密码", systemImage: "person.crop.circle.badge.checkmark") {
+                        flow.reportLocalUnlock()
+                    }
+                    .mkGlassButtonStyle(prominent: pending.restartVerifiedAt != nil && !flow.mayRegister(device),
+                        tint: MKTheme.brand)
                 }
 
                 Divider()
@@ -55,7 +67,7 @@ import SwiftUI
         if flow.outcome == .refused || flow.outcome == .wrongKey || flow.outcome == .challenge {
             return .danger
         }
-        if flow.evidence == .locked || flow.outcome == .uncertain {
+        if (flow.pending?.rehearsalFailure != nil && !flow.busy) || flow.evidence == .locked || flow.outcome == .uncertain {
             return .warning
         }
         if flow.evidence == .system || flow.outcome == .unlocked || flow.outcome == .normal {
@@ -74,10 +86,11 @@ import SwiftUI
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            if pending.rehearsalFailure != nil {
-                StatusPill(title: "未通过", tone: .warning)
-            } else if flow.busy {
+            if flow.busy {
                 StatusPill(title: stepShortTitle, systemImage: "arrow.triangle.2.circlepath", tone: .active, pulsing: true)
+            } else if pending.rehearsalFailure != nil {
+                StatusPill(title: pending.restartVerifiedAt == nil ? "待核实" : "已重启",
+                    tone: pending.restartVerifiedAt == nil ? .warning : .online)
             } else if pending.isRehearsal && pending.returned != nil {
                 StatusPill(title: flow.mayRegister(device) ? "待确认" : "待核实", tone: .warning)
             } else {
@@ -122,7 +135,8 @@ import SwiftUI
         let sending = flow.stage == .restarting || flow.stage == .sending
         let acknowledged = pending.action == .restart
             ? pending.acknowledged : (pending.receipt == Outcome.normal.rawValue || pending.receipt == Outcome.unlocked.rawValue)
-        return TimelineRow(state: sending ? .active : (acknowledged ? .completed : .attention), isLast: false) {
+        let confirmed = pending.restartVerifiedAt != nil
+        return TimelineRow(state: sending ? .active : (acknowledged || confirmed ? .completed : .attention), isLast: false) {
             VStack(alignment: .leading, spacing: 4) {
                 if sending {
                     ProgressView(flow.stage == .restarting ? "正在发送重启请求，等待回执…" : "正在提交解锁请求…")
@@ -131,13 +145,16 @@ import SwiftUI
                     Text(pending.headline)
                         .font(.subheadline.weight(.semibold))
                 }
-                if let restartAt = pending.restartAt {
+                if let verified = pending.restartVerifiedAt {
+                    Text("核实时间 · " + verified.formatted(date: .omitted, time: .standard))
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if let restartAt = pending.restartAt {
                     Text(
                         "前次重启 · \(restartAt.formatted(date: .omitted, time: .standard)) · \(pending.restartRoute?.title ?? "")"
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                } else if pending.action == .restart && pending.acknowledged {
+                } else if pending.action == .restart && pending.acknowledged && flow.stage == .awaitingRestart {
                     Text("目标端约有 10 秒可取消，未保存的文稿可能暂停重启。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -146,6 +163,27 @@ import SwiftUI
                     Text("\(r.text.0)：\(r.text.1)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func lateRecovery(_ pending: RecoveryRecord) -> some View {
+        TimelineRow(state: flow.busy ? .active : .attention, isLast: true) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(pending.assisted == true ? "已记录现场解锁" : "未验证无人值守恢复")
+                    .font(.subheadline.weight(.semibold))
+                Text(pending.assisted == true
+                    ? "连回原来的 Mac 并核实新启动后，将自动完成本次演练。"
+                    : "如果在 Mac 上输入过密码，请在下方确认。无需再次重启。")
+                    .font(.caption).foregroundStyle(.secondary)
+                if flow.busy {
+                    ProgressView("正在复查连接…").controlSize(.small)
+                } else if pending.restartVerifiedAt == nil || !flow.online() || flow.permission != .allowed
+                    || pending.assisted == true {
+                    Button("重新检查 · 不重启", systemImage: "arrow.clockwise") { flow.reconcile() }
+                        .mkGlassButtonStyle(prominent: true, tint: MKTheme.brand)
+                        .disabled(flow.coolingDown)
                 }
             }
         }
@@ -211,7 +249,7 @@ import SwiftUI
                         HStack(spacing: 8) {
                             if pending.isRehearsal {
                                 if !flow.mayRegister(device) {
-                                    Button(pending.returned == nil ? "继续观察" : "已远程登录，核实重启") { flow.reconcile() }
+                                    Button(pending.returned == nil ? "继续观察" : "复查连接和重启结果") { flow.reconcile() }
                                         .disabled(flow.coolingDown)
                                         .mkGlassButtonStyle(prominent: true, tint: MKTheme.brand)
                                 }
@@ -403,8 +441,8 @@ import SwiftUI
                     }
                 } else {
                     Text(pending.returned == nil
-                        ? "请留在 Mac 旁。若必须在现场输入密码，先恢复电脑，再结束本次演练。"
-                        : "请在 20 分钟内从外网登录并操作桌面，再回到归航核实。现场解锁过就请结束演练。")
+                        ? "请留在 Mac 旁，先不要登录。若只能现场输入密码，登录后请在这里确认。"
+                        : "请在 20 分钟内从外网登录并操作桌面，再回到归航核实。若已现场解锁，请在下方确认。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }

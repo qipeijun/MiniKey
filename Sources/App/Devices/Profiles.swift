@@ -62,6 +62,8 @@ struct Device: Codable, Identifiable, Equatable, Sendable {
     var magicDNS: String?
     // 只记录已验证的控制端收到 Mac 测试回执的时间，不能用于判断实时在线。
     var connectionTestedAt: Date?
+    /// 已核实新启动，且用户确认曾现场解锁。仅作引导，不能代替外网演练。
+    var lastAssistedRestart: Date?
     var mode: RecoveryMode?
     var registeredBoot: Data?
     var observedReturn: Date?

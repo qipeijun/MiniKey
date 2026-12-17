@@ -142,6 +142,8 @@ import Foundation
         await deviceListTests()
         await connectionTestFlow()
         await onSiteRehearsal()
+        await lateRehearsalRecovery()
+        restartCountdown()
         await restartFeedbackTests()
         await recoveryTests()
         await trustTests()
@@ -975,6 +977,135 @@ extension Runner {
 }
 
 extension Runner {
+    static func restartCountdown() {
+        let start = ContinuousClock.now
+        let timer = RestartCountdown(start: start)
+        for tick in -1...101 {
+            let now = start.advanced(by: .milliseconds(tick * 100))
+            let reading = timer.reading(at: now)
+            let remaining = min(100, max(0, 100 - tick))
+            precondition(reading.seconds == (remaining + 9) / 10)
+            precondition(abs(reading.fraction - Double(remaining) / 100) < 0.000001)
+            if reading.seconds > 0 {
+                let next = timer.nextTick(after: reading.seconds)
+                precondition(next > now && next <= timer.deadline)
+                precondition(timer.reading(at: next).seconds == reading.seconds - 1)
+            }
+        }
+        precondition(timer.reading(at: timer.deadline.advanced(by: .seconds(50))).seconds == 0)
+        print("PASS 倒计时首帧 10、整秒边界、最后一秒和延迟唤醒，数字与进度共用截止时间")
+    }
+
+    static func lateRehearsalRecovery() async {
+        var d = mac
+        d.route = .tail
+        d.host = "100.72.1.10"
+        d.watch = true
+        d.mode = .managed
+        d.receiverKey = Data(repeating: 4, count: 32).base64EncodedString()
+        d.controllerKey = Data(repeating: 7, count: 32).base64EncodedString()
+        d.connectionTestedAt = Date().addingTimeInterval(-400)
+        let origin = Data(repeating: 5, count: 32)
+        let newBoot = Data(repeating: 6, count: 32)
+        let ticket = RecoveryRecord(action: .restart, started: Date().addingTimeInterval(-280), route: .tail,
+            acknowledged: true, origin: origin, interrupted: Date().addingTimeInterval(-260),
+            rehearsal: true, rehearsalFailure: "Mac 尚未返回。")
+        let sim = Sim()
+        sim.journal = RecoveryJournal()
+        precondition(sim.journal!.put(d.id, ticket))
+        sim.markers = [newBoot]
+        let flow = sim.flow(d)
+        flow.reconcile()
+        flow.reconcile()
+        await until { !flow.busy }
+        precondition(flow.online() && sim.calls == ["verify"], "旧演练超时后回到前台，必须只读复查恢复状态")
+        precondition(flow.pending?.restartVerifiedAt != nil && !flow.canRestart && !flow.mayRegister(d))
+        flow.reportLocalUnlock()
+        flow.reportLocalUnlock()
+        precondition(flow.online() && flow.pending == nil && sim.journal!.get(d.id) == nil)
+        precondition(flow.library.current!.lastAssistedRestart != nil && !flow.library.current!.readyForRestart)
+        precondition(flow.trialReturn == nil && flow.confirmedBoot == nil && !flow.mayRegister(flow.library.current!))
+        precondition(sim.calls == ["verify"])
+        print("PASS 旧版超时记录重开只读复查一次，已重启和需现场解锁分开记录，保留在线状态")
+
+        for reason in ["same", "invalid", "denied", "offline", "changed", "wrongKey", "unknown", "persist"] {
+            let test = Sim()
+            test.journal = RecoveryJournal()
+            precondition(test.journal!.put(d.id, ticket))
+            test.markers = [reason == "same" ? origin : (reason == "invalid" ? Data([0]) : newBoot)]
+            if reason == "denied" { test.grants = [.denied] }
+            if reason == "unknown" { test.grants = [.unknown] }
+            if reason == "changed" { test.grants = [.changed] }
+            if reason == "offline" { test.checks = [.unavailable] }
+            if reason == "wrongKey" { test.checks = [.mismatch] }
+            test.persistOK = reason != "persist"
+            let state = test.flow(d)
+            state.reportLocalUnlock()
+            await until { !state.busy }
+            precondition(state.pending?.assisted == true && state.library.current!.lastAssistedRestart == nil)
+            precondition((state.pending?.restartVerifiedAt != nil) == (reason == "persist"))
+            precondition(!state.canRestart && !state.mayRegister(state.library.current!) && test.calls == ["verify"])
+        }
+        print("PASS 原启动、无效标识、未授权、失联、身份变化及存储失败均不误报现场恢复完成")
+
+        let late = Sim()
+        late.journal = RecoveryJournal()
+        var active = ticket
+        active.rehearsalFailure = nil
+        precondition(late.journal!.put(d.id, active))
+        late.checks = [.unavailable, .verified]
+        late.markers = [newBoot]
+        let first = late.flow(d)
+        first.reconcile()
+        await until { !first.busy }
+        precondition(first.pending?.rehearsalFailure != nil && first.evidence == .down)
+        let reopened = late.flow(d)
+        reopened.reportLocalUnlock()
+        await until { !reopened.busy }
+        precondition(reopened.pending == nil && reopened.library.current!.lastAssistedRestart != nil)
+        precondition(!reopened.canRestart && reopened.online() && late.calls == ["verify", "verify"])
+        print("PASS 观察期结束后先离线再上线，冷启动复查恢复，不补登、不发凭据或重启")
+
+        let waiting = Sim()
+        waiting.journal = RecoveryJournal()
+        let interrupted = RecoveryRecord(action: .restart, started: Date().addingTimeInterval(-90), route: .tail,
+            acknowledged: true, origin: origin, interrupted: Date().addingTimeInterval(-60), rehearsal: true)
+        precondition(waiting.journal!.put(d.id, interrupted))
+        waiting.suspendAt = "wait"
+        waiting.markers = [newBoot]
+        let observing = waiting.flow(d)
+        observing.reconcile()
+        await until { waiting.pending != nil }
+        precondition(observing.stage == .recovering)
+        observing.reportLocalUnlock()
+        waiting.resume()
+        await until { !observing.busy }
+        precondition(observing.pending == nil && !observing.canRestart && observing.online())
+        precondition(waiting.calls == ["wait", "verify"] && observing.library.current!.lastAssistedRestart != nil)
+        print("PASS 仍在等待上线时报告现场解锁，停止原观察任务，迟到的旧回调不能覆盖新结果")
+
+        let prelogin = Sim()
+        prelogin.journal = RecoveryJournal()
+        var shared = interrupted
+        shared.returned = Date().addingTimeInterval(-15)
+        precondition(prelogin.journal!.put(d.id, shared))
+        prelogin.markers = [Data(), newBoot]
+        prelogin.grants = [.unknown, .allowed]
+        prelogin.checks = [.verified, .verified]
+        let desktop = prelogin.flow(d)
+        desktop.reconcile()
+        await until { !desktop.busy }
+        precondition(desktop.mayOpen(d) && !desktop.mayRegister(d) && !desktop.canRestart)
+        let next = prelogin.flow(d)
+        next.reconcile()
+        await until { !next.busy }
+        precondition(next.mayRegister(d))
+        next.reportLocalUnlock()
+        precondition(!next.canRestart && !next.mayRegister(next.library.current!) && next.pending == nil)
+        precondition(next.library.current!.lastAssistedRestart != nil && prelogin.calls == ["verify", "screen", "verify", "screen"])
+        print("PASS 登录前重开仍能进入已核验的屏幕共享，现场登录后不登记无人值守")
+    }
+
     static func onSiteRehearsal() async {
         var d = mac
         d.route = .tail
@@ -1017,7 +1148,7 @@ extension Runner {
             case "ok": sim.suspendAt = "wait"
             case "locked": sim.boots = [.system, .locked]
             case "signedIn": sim.boots = [.system, .system]
-            case "noBreak": sim.checks = Array(repeating: .verified, count: 50)
+            case "noBreak": sim.checks = Array(repeating: .verified, count: 52)
             case "noReply": sim.restartResult = .uncertain
             case "refused": sim.restartResult = .denied
             case "background": sim.suspendAt = "restart"
