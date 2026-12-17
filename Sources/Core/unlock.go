@@ -86,7 +86,8 @@ func (a *attempt) reply(name, instruction string, q []string, echo []bool, pw st
 	a.notice(name)
 	a.notice(instruction)
 	prompt := strings.ToLower(strings.TrimSpace(q[0]))
-	if !a.verified || (a.requireLocked && !a.locked) || len(q) != 1 || len(echo) != 1 || echo[0] || !strings.HasSuffix(prompt, "password:") {
+	validPrompt := strings.HasSuffix(prompt, ":") && (strings.HasPrefix(prompt, "password") || strings.HasSuffix(prompt, "password:"))
+	if !a.verified || (a.requireLocked && !a.locked) || len(q) != 1 || len(echo) != 1 || echo[0] || !validPrompt {
 		a.unexpected = true
 		return nil, errors.New("unexpected challenge")
 	}
