@@ -595,7 +595,7 @@ import SwiftUI
             service.config?.receiver ?? (local.isEmpty ? nil : local)
         }
 
-        var body: some View {
+        private var receiverPage: some View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     if service.config == nil && !service.failed {
@@ -659,6 +659,18 @@ import SwiftUI
                     do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 }
             }
+        }
+
+        private var isRenaming: Binding<Bool> {
+            Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })
+        }
+
+        private var canSaveName: Bool {
+            (1...48).contains(newName.trimmingCharacters(in: .whitespacesAndNewlines).count)
+        }
+
+        var body: some View {
+            receiverPage
             .alert("更新监听地址并保留可信设备？", isPresented: $confirmAddress) {
                 Button("更新地址") {
                     closeInvite()
@@ -700,13 +712,12 @@ import SwiftUI
             } message: { peer in
                 Text(peer.name + " · " + peer.key)
             }
-            .alert("修改设备备注", isPresented: Binding(
-                get: { renaming != nil }, set: { if !$0 { renaming = nil } }), presenting: renaming
-            ) { peer in
+            .alert("修改设备备注", isPresented: isRenaming, presenting: renaming) { peer in
                 TextField("设备名称", text: $newName)
-                Button("保存") { service.rename(peer, to: newName) }
-                    .disabled(!(1...48).contains(newName.trimmingCharacters(in: .whitespacesAndNewlines).count))
+                Button("保存") { service.rename(peer, to: newName) }.disabled(!canSaveName)
                 Button("取消", role: .cancel) {}
+            } message: { _ in
+                Text("仅更改此 Mac 上显示的名称。")
             }
             .alert("清除本机全部可信设备？", isPresented: $clearAll) {
                 Button("清除", role: .destructive) { service.clear() }
