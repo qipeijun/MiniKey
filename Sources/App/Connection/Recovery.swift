@@ -11,14 +11,14 @@ enum RecoveryMode: String, Codable, CaseIterable, Sendable {
         switch self {
         case .untested: return "仅检查与解锁"
         case .gateway: return "局域网或子网路由"
-        case .managed: return "单机 · 已部署认证重启"
+        case .managed: return "单机恢复"
         }
     }
     var guidance: String {
         switch self {
         case .untested: return "默认不发起重启。先在现场验证重启后还能从外网进入桌面。"
         case .gateway: return "外网访问需要另一台常在线的 Tailscale 子网路由，能在磁盘解锁前到达 Mac。"
-        case .managed: return "需要认证重启、登录前联网和屏幕共享。首次请留在 Mac 旁，确认不用在现场解锁也能远程登录。"
+        case .managed: return "首次演练请留在 Mac 旁。Wi-Fi 恢复和外网恢复分别验证，均需开启远程登录与屏幕共享。"
         }
     }
 }
@@ -94,6 +94,13 @@ struct RecoveryRecord: Codable, Equatable, Sendable {
     var assisted: Bool?
     /// 仅记录原配对接收端已进入新启动的核验时间，不代表现在在线或登录前可达。
     var restartVerifiedAt: Date?
+    /// 非空时通过本次固定的局域网地址观察恢复，主控制地址和重启回执保持不变。
+    var wifiHost: String?
+    /// 发出解锁前写入。中断或结果不明时只能复查，不能再次提交。
+    var unlockRequestedAt: Date?
+    /// 解锁已确认但可选的本机快捷记录保存失败，后续进度不能掩盖此提示。
+    var saveFailed: Bool?
+    var isWiFi: Bool { action == .restart && wifiHost != nil }
     var isRehearsal: Bool { action == .restart && rehearsal == true }
     var headline: String {
         switch action {
@@ -106,8 +113,7 @@ struct RecoveryRecord: Codable, Equatable, Sendable {
     }
 }
 
-// Write a separate, atomic receipt BEFORE crossing the side-effect boundary.
-// The key is a device UUID. No usernames, routes' addresses or secrets in this file.
+// 提交前按设备 UUID 原子写入操作记录。仅同一 Wi-Fi 恢复固定本次局域网地址，不保存账户或凭据。
 @MainActor final class RecoveryJournal {
     private let url: URL?
     private var entries: [String: RecoveryRecord] = [:]
@@ -149,6 +155,26 @@ extension Device {
     var recovery: RecoveryMode { mode ?? .untested }
     var directTailscale: Bool { RoutePlanner.select(self) == .tail && Route.isDirectIP(host) }
     var needsConnectionTest: Bool { directTailscale && connectionTestedAt == nil }
+
+    var wifiReady: Bool {
+        guard directTailscale, recovery == .managed, watch, !needsConnectionTest, hasReceiver,
+            identityBlocked != true, let wifiRecovery, Route.home.accepts(wifiRecovery.host),
+            let date = wifiRecovery.completedAt, date <= Date() else { return false }
+        return true
+    }
+
+    /// 仅临时用于本地 SSH 和桌面，不能替代原设备写回设备库或查找接收服务。
+    func localTarget(_ ip: String) -> Device? {
+        guard Route.home.accepts(ip) else { return nil }
+        var target = self
+        target.host = ip
+        target.route = .home
+        target.automaticRoute = false
+        target.receiverKey = nil
+        target.magicDNS = nil
+        target.wifiRecovery = WiFiRecovery(host: ip)
+        return target.valid ? target : nil
+    }
 
     /// 直连时，当前可达无法证明磁盘解锁后能重新连接。
     var readyForRestart: Bool {
@@ -360,6 +386,7 @@ struct PairingInvite: Codable {
             d.registeredBoot = nil
             d.observedReturn = nil
             d.lastAssistedRestart = nil
+            d.wifiRecovery = nil
             d.connectionTestedAt = nil
         }
         d.mode = mode

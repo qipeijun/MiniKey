@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import LocalAuthentication
 import Network
+import Observation
 
 extension Device {
     var account: String {
@@ -17,25 +18,61 @@ extension Device {
     import UIKit
 #endif
 
-@MainActor final class TargetVerifier {
+@MainActor @Observable final class TargetVerifier {
     private let monitor = NWPathMonitor()
+    private let wifi = NWPathMonitor(requiredInterfaceType: .wifi)
     private var path: NWPath?
+    private var wifiPath: NWPath?
     init() {
         monitor.pathUpdateHandler = { [weak self] value in
             Task { @MainActor in self?.path = value }
         }
         monitor.start(queue: DispatchQueue(label: "MiniKey.path"))
+        wifi.pathUpdateHandler = { [weak self] value in
+            Task { @MainActor in self?.wifiPath = value }
+        }
+        wifi.start(queue: DispatchQueue(label: "MiniKey.wifi"))
     }
-    deinit { monitor.cancel() }
+    deinit { monitor.cancel(); wifi.cancel() }
+
+    /// 只允许当前 Wi-Fi 物理接口所在的直连子网，蜂窝和隧道的私网地址不能作证明。
+    func wifiIndex(_ host: String) -> Int32? {
+        guard let path = wifiPath, path.status == .satisfied, path.usesInterfaceType(.wifi),
+            Route.home.accepts(host) else { return nil }
+        let names = Set(path.availableInterfaces.filter { $0.type == .wifi }.map(\.name))
+        var remote = in_addr()
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard inet_pton(AF_INET, host, &remote) == 1, getifaddrs(&list) == 0, let first = list else { return nil }
+        defer { freeifaddrs(first) }
+        var cursor = list
+        while let node = cursor {
+            let entry = node.pointee
+            cursor = entry.ifa_next
+            guard names.contains(String(cString: entry.ifa_name)),
+                let addr = entry.ifa_addr, let mask = entry.ifa_netmask,
+                addr.pointee.sa_family == AF_INET, mask.pointee.sa_family == AF_INET else { continue }
+            let ip = UnsafeRawPointer(addr).assumingMemoryBound(to: sockaddr_in.self).pointee.sin_addr.s_addr
+            let bits = UnsafeRawPointer(mask).assumingMemoryBound(to: sockaddr_in.self).pointee.sin_addr.s_addr
+            if bits != 0, remote.s_addr != ip, (ip & bits) == (remote.s_addr & bits),
+                let index = Int32(exactly: if_nametoindex(entry.ifa_name)), index > 0 { return index }
+        }
+        return nil
+    }
+    /// 临时地址失去 Wi-Fi 绑定时停止。只有原线路可由系统选择路由。
+    func interfaceIndex(for d: Device) -> Int32? {
+        if d.route == .home, d.wifiRecovery?.host == d.host { return wifiIndex(d.host) }
+        return 0
+    }
     func verify(_ d: Device) async -> Verification {
         if let p = path, p.status == .unsatisfied {
             if p.unsatisfiedReason == .localNetworkDenied { return .denied }
             if p.unsatisfiedReason == .notAvailable { return .offline }
         }
+        guard let index = interfaceIndex(for: d) else { return .offline }
         let handle = MKNewCheck()
         let raw = await withTaskCancellationHandler {
             await Task.detached(priority: .userInitiated) {
-                MKCheck(handle, d.endpoint, d.pin)
+                MKCheck(handle, d.endpoint, d.pin, index)
             }.value
         } onCancel: {
             MKCancelCheck(handle)
@@ -103,8 +140,9 @@ extension ConnectionServices {
             verify: verifier.verify, authorize: credentials.obtain,
             invalidate: credentials.invalidate,
             submit: { d, password in
+                guard let index = verifier.interfaceIndex(for: d) else { return .offline }
                 let raw = await Task.detached(priority: .userInitiated) {
-                    MKUnlock(d.endpoint, d.user, d.pin, password)
+                    MKUnlock(d.endpoint, d.user, d.pin, password, index)
                 }.value
                 return Outcome(rawValue: raw) ?? .uncertain
             },
@@ -122,16 +160,21 @@ extension ConnectionServices {
                 #endif
             },
             screen: { host in
-                await Task.detached { MKScreenReady(host) == 1 }.value
+                await Task.detached { MKScreenReady(host, 0) == 1 }.value
+            },
+            wifiScreen: { host in
+                guard let index = verifier.wifiIndex(host) else { return false }
+                return await Task.detached { MKScreenReady(host, index) == 1 }.value
             },
             evidence: { d in
-                await Task.detached(priority: .userInitiated) {
+                guard let index = verifier.interfaceIndex(for: d) else { return .down }
+                return await Task.detached(priority: .userInitiated) {
                     if d.hasReceiver, let peer = d.receiverKey {
                         let reply = MKReceiverCheck(d.endpoint, peer)
                         if reply == 1 { return BootEvidence.system }
                         if reply == 2 { return BootEvidence.receiverChanged }
                     }
-                    return BootEvidence(rawValue: MKBootStage(d.endpoint, d.user, d.pin)) ?? .down
+                    return BootEvidence(rawValue: MKBootStage(d.endpoint, d.user, d.pin, index)) ?? .down
                 }.value
             },
             bootMarker: { d in
@@ -150,16 +193,20 @@ extension ConnectionServices {
             }, receiverApproval: credentials.receiverKey,
             testConnection: { d, key, marker in
                 guard let peer = d.receiverKey, d.hasReceiver, marker.count == 32, key.count == 32 else {
-                    return .denied
+                    return (.denied, [])
                 }
-                let result = await Task.detached(priority: .userInitiated) {
-                    key.withUnsafeBytes { (ptr: UnsafeRawBufferPointer) in
+                return await Task.detached(priority: .userInitiated) { () -> (RestartResult, [String]) in
+                    var bytes = [UInt8](repeating: 0, count: 128)
+                    let result = key.withUnsafeBytes { (ptr: UnsafeRawBufferPointer) in
                         MKTestConnection(d.recovery == .managed ? 1 : 0, marker.base64EncodedString(),
-                            d.endpoint, peer, ptr.bindMemory(to: UInt8.self).baseAddress, 32)
+                            d.endpoint, peer, ptr.bindMemory(to: UInt8.self).baseAddress, 32, &bytes, 128)
                     }
+                    let hosts = String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+                        .split(separator: ",").prefix(8).map(String.init)
+                    return (RestartResult(rawValue: result) ?? .uncertain, hosts)
                 }.value
-                return RestartResult(rawValue: result) ?? .uncertain
             },
+            onWiFi: { verifier.wifiIndex($0) != nil },
             restart: { d, key, marker in
                 guard let peer = d.receiverKey, d.hasReceiver, marker.count == 32, key.count == 32 else {
                     return .denied

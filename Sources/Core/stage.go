@@ -20,6 +20,10 @@ const (
 	stageDown
 )
 
+func fileVaultNotice(s string) bool {
+	return len(s) <= 16384 && strings.Contains(strings.ToLower(strings.Join(strings.Fields(s), " ")), lockedNotice)
+}
+
 func inspectStage(c net.Conn, user, pin string) int {
 	defer c.Close()
 	if c.SetDeadline(time.Now().Add(5*time.Second)) != nil {
@@ -31,7 +35,7 @@ func inspectStage(c net.Conn, user, pin string) int {
 		if len(s) > 16384 {
 			return stop
 		}
-		if strings.Contains(strings.ToLower(strings.Join(strings.Fields(s), " ")), lockedNotice) {
+		if fileVaultNotice(s) {
 			locked = true
 			return stop
 		}
@@ -69,13 +73,13 @@ func inspectStage(c net.Conn, user, pin string) int {
 		return stageUnknown
 	}
 }
-func bootStage(host, user, pin string) int {
+func bootStage(host, user, pin string, index int) int {
 	if !valid(host, user, pin) {
 		return stageDown
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	c, err := (&net.Dialer{}).DialContext(ctx, "tcp4", net.JoinHostPort(host, "22"))
+	c, err := dialerFor(index).DialContext(ctx, "tcp4", net.JoinHostPort(host, "22"))
 	if err != nil {
 		return stageDown
 	}

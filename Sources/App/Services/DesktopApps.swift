@@ -357,7 +357,7 @@
                 guard !target.utf8.contains(0), MKLocalInterface(target) == 1 else {
                     return 0
                 }
-                return MKScreenReady(target) == 1 ? 2 : 1
+                return MKScreenReady(target, 0) == 1 ? 2 : 1
             }.value
             guard !Task.isCancelled, ip == target else { return }
             checking = false

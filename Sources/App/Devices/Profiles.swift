@@ -64,6 +64,8 @@ struct Device: Codable, Identifiable, Equatable, Sendable {
     var connectionTestedAt: Date?
     /// 已核实新启动，且用户确认曾现场解锁。仅作引导，不能代替外网演练。
     var lastAssistedRestart: Date?
+    /// 只对本机验证过的局域网地址有效。与外网演练记录分开保存。
+    var wifiRecovery: WiFiRecovery?
     var mode: RecoveryMode?
     var registeredBoot: Data?
     var observedReturn: Date?
@@ -86,6 +88,12 @@ struct Device: Codable, Identifiable, Equatable, Sendable {
         }
         return d
     }
+}
+struct WiFiRecovery: Codable, Equatable, Sendable {
+    /// 由原接收端在已认证的测试回执中提供，再由手机核实 SSH 指纹。
+    let host: String
+    /// 用户确认在该局域网从手机恢复桌面的时间。
+    var completedAt: Date?
 }
 struct LibraryState: Codable {
     var devices = [Device]()

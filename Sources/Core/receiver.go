@@ -153,7 +153,12 @@ func (r *receiver) handle(c net.Conn) {
 			_ = r.listener.Close()
 		}
 		r.mu.Unlock()
-		_ = req.Reply(test || restart, nil)
+		// 仅在已配对的加密测试连接中提供恢复地址，匿名状态检查和重启不携带地址。
+		var reply []byte
+		if test && r.managed {
+			reply = recoveryAddresses()
+		}
+		_ = req.Reply(test || restart, reply)
 	}
 }
 func (r *receiver) state() int {
@@ -286,6 +291,10 @@ func contactAddress(addr, server string, seed []byte, managed bool, marker strin
 }
 
 func sendToReceiver(addr, server string, seed []byte, action, marker string) int {
+	return requestReply(addr, server, seed, action, marker, nil)
+}
+
+func requestReply(addr, server string, seed []byte, action, marker string, reply []byte) int {
 	key, err := pairedKey(server)
 	if err != nil {
 		return receiverWrong
@@ -333,14 +342,37 @@ func sendToReceiver(addr, server string, seed []byte, action, marker string) int
 	if seed == nil {
 		return requestDenied
 	}
-	ok, _, err := conn.SendRequest(action, true, []byte(marker))
+	ok, data, err := conn.SendRequest(action, true, []byte(marker))
 	if err != nil {
 		return requestUncertain
 	}
 	if !ok {
 		return requestDenied
 	}
+	if len(data) > 0 && len(data) < len(reply) && action == testActionFor(true) {
+		copy(reply, data)
+	}
 	return receiverReady
+}
+
+// 最多返回 8 个物理网卡私网 IPv4。排除隧道、虚拟网桥和回环。
+func recoveryAddresses() []byte {
+	interfaces, _ := net.Interfaces()
+	var ips []string
+	for _, iface := range interfaces {
+		if !strings.HasPrefix(iface.Name, "en") || iface.Flags&net.FlagUp == 0 ||
+			iface.Flags&(net.FlagPointToPoint|net.FlagLoopback) != 0 {
+			continue
+		}
+		addrs, _ := iface.Addrs()
+		for _, addr := range addrs {
+			ip, _, err := net.ParseCIDR(addr.String())
+			if err == nil && internalAddress(ip.String(), false) && len(ips) < 8 {
+				ips = append(ips, ip.String())
+			}
+		}
+	}
+	return []byte(strings.Join(ips, ","))
 }
 
 // Look only at local, active interfaces. A VPN address is not evidence that

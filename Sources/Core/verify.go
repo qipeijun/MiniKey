@@ -54,14 +54,14 @@ func checkKey(c net.Conn, pin string) int {
 	}
 }
 
-func verifyTarget(ctx context.Context, host, pin string) int {
+func verifyTarget(ctx context.Context, host, pin string, index int) int {
 	if !valid(host, "check", pin) {
 		return targetInvalid
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	addr := net.JoinHostPort(host, "22")
-	c, err := (&net.Dialer{}).DialContext(ctx, "tcp4", addr)
+	c, err := dialerFor(index).DialContext(ctx, "tcp4", addr)
 	if err != nil {
 		return targetUnavailable
 	}
@@ -109,7 +109,7 @@ func cancelProbe(id int32) {
 		p.cancel()
 	}
 }
-func runProbe(id int32, host, pin string) int {
+func runProbe(id int32, host, pin string, index int) int {
 	probes.Lock()
 	p, ok := probes.live[id]
 	probes.Unlock()
@@ -125,5 +125,5 @@ func runProbe(id int32, host, pin string) int {
 	if p.ctx.Err() != nil {
 		return targetCancelled
 	}
-	return verifyTarget(p.ctx, host, pin)
+	return verifyTarget(p.ctx, host, pin, index)
 }

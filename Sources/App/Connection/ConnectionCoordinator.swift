@@ -36,12 +36,14 @@ enum AccessFailure: Error {
     var persist: (LibraryState) -> Bool
     var openShortcut: (Route) async -> Bool
     var screen: (String) async -> Bool
+    var wifiScreen: (String) async -> Bool
     var evidence: (Device) async -> BootEvidence = { _ in .unknown }
     var bootMarker: (Device) async -> Data? = { _ in nil }
     var permission: (Device) async -> PairingState = { _ in .unknown }
     var resolve: (String) async -> String? = { _ in nil }
     var receiverApproval: (Device, ReceiverOperation) async throws -> Data = { _, _ in throw AccessFailure.unavailable }
-    var testConnection: (Device, Data, Data) async -> RestartResult = { _, _, _ in .denied }
+    var testConnection: (Device, Data, Data) async -> (RestartResult, [String]) = { _, _, _ in (.denied, []) }
+    var onWiFi: (String) -> Bool = { _ in false }
     var restart: (Device, Data, Data) async -> RestartResult = { _, _, _ in .denied }
     var rest: () async -> Void = { try? await Task.sleep(for: .seconds(4)) }
 }
@@ -255,9 +257,10 @@ enum AccessFailure: Error {
         desktopChecked = nil
     }
     func mayOpen(_ d: Device, now: Date = Date()) -> Bool {
-        guard d == library.current, !busy, d.identityBlocked != true, desktopEndpoint == d.endpoint,
+        guard d == library.current, !busy, d.identityBlocked != true, desktopEndpoint == (pending?.wifiHost ?? d.endpoint),
             let t = desktopChecked, now >= t, now.timeIntervalSince(t) < 90
         else { return false }
+        if let host = pending?.wifiHost { return services.onWiFi(host) && host == d.wifiRecovery?.host }
         return true
     }
     func mayRegister(_ d: Device, now: Date = Date()) -> Bool {
@@ -265,10 +268,20 @@ enum AccessFailure: Error {
             d.identityBlocked != true, d.hasReceiver, d.recovery != .untested
         else { return false }
         if let pending {
-            guard pending.isRehearsal, pending.acknowledged, pending.rehearsalFailure == nil, pending.assisted != true,
-                pending.interrupted != nil, pending.returned == trialReturn, pending.origin == originalBoot,
-                pending.route == RoutePlanner.select(d), permission == .allowed, online(at: now),
-                !d.needsConnectionTest, d.recovery == .managed else { return false }
+            if let ip = pending.wifiHost {
+                guard pending.isWiFi, pending.acknowledged, pending.interrupted != nil, pending.assisted != true,
+                    pending.unlockRequestedAt != nil, pending.receipt == Outcome.unlocked.rawValue,
+                    pending.route == RoutePlanner.select(d),
+                    pending.rehearsalFailure == nil, pending.restartVerifiedAt != nil, pending.returned != nil,
+                    pending.origin == originalBoot, pending.returned == trialReturn, d.wifiRecovery?.host == ip,
+                    d.directTailscale, d.recovery == .managed, !d.needsConnectionTest, mayOpen(d, now: now),
+                    permission == .allowed, online(at: now) else { return false }
+            } else {
+                guard pending.isRehearsal, pending.acknowledged, pending.rehearsalFailure == nil, pending.assisted != true,
+                    pending.interrupted != nil, pending.returned == trialReturn, pending.origin == originalBoot,
+                    pending.route == RoutePlanner.select(d), permission == .allowed, online(at: now),
+                    !d.needsConnectionTest, d.recovery == .managed else { return false }
+            }
         }
         if d.recovery != .managed { return true }
         guard let confirmedBoot, confirmedBoot.count == 32, let originalBoot,
@@ -278,7 +291,7 @@ enum AccessFailure: Error {
         return true
     }
 
-    /// 用户确认已从外网登录桌面后再登记。保存失败时保留演练记录，不提前开放日常重启。
+    /// 用户确认已从相应网络登录桌面后再登记。Wi-Fi 恢复不能产生外网授权。
     func registerDrill(_ d: Device) {
         guard mayRegister(d) else {
             note = "登记条件已变化，请重新核实 Mac 状态。"
@@ -286,6 +299,22 @@ enum AccessFailure: Error {
         }
         var verified = d
         verified.lastAssistedRestart = nil
+        if pending?.isWiFi == true {
+            verified.wifiRecovery?.completedAt = Date()
+            var next = library
+            next.put(verified)
+            guard services.persist(next) else { note = "未能保存局域网演练结果，请重试。"; return }
+            guard updateTask(nil) else { return }
+            library = next
+            originalBoot = nil
+            confirmedBoot = nil
+            trialReturn = nil
+            transitionSeen = false
+            outcome = nil
+            resetDesktop()
+            note = "已确认手机恢复桌面。可在同一 Wi-Fi 下重启，外网权限保持不变。"
+            return
+        }
         verified.registeredBoot = d.recovery == .managed ? confirmedBoot : nil
         verified.observedReturn = d.recovery == .managed ? trialReturn : nil
         verified.drillAt = Date()
@@ -304,9 +333,14 @@ enum AccessFailure: Error {
         note = "已登记恢复演练。每次远程重启仍需单独确认。"
     }
     private let journal: RecoveryJournal
+    func wifiReachable(_ d: Device) -> Bool {
+        guard let host = d.wifiRecovery?.host else { return false }
+        return services.onWiFi(host)
+    }
     var canRestart: Bool {
         guard let d = library.current else { return false }
-        return stage == .idle && d.valid && d.hasReceiver && d.readyForRestart && pending == nil
+        return stage == .idle && d.valid && d.hasReceiver && pending == nil
+            && (d.readyForRestart || (d.wifiReady && wifiReachable(d)))
             && journal.readable
             && online() && permission == .allowed && !coolingDown
             && d.identityBlocked != true
@@ -320,10 +354,15 @@ enum AccessFailure: Error {
     var canStartRehearsal: Bool {
         guard let d = library.current else { return false }
         return d.directTailscale && d.recovery == .managed && !d.rehearsed && d.watch
+            && !d.wifiReady && (d.wifiRecovery == nil || wifiReachable(d))
             && !d.needsConnectionTest && journal.readable && canTestConnection
     }
     var canUnlock: Bool {
-        pending?.action != .unlock && pending?.isRehearsal != true && journal.readable && evidence != .receiverChanged
+        if let ticket = pending, let ip = ticket.wifiHost {
+            return ticket.assisted != true && ticket.unlockRequestedAt == nil && ticket.interrupted != nil
+                && evidence == .locked && journal.readable && services.onWiFi(ip) && ip == library.current?.wifiRecovery?.host
+        }
+        return pending?.action != .unlock && pending?.isRehearsal != true && journal.readable && evidence != .receiverChanged
     }
     private var needsManual = Set<UUID>()
     var manualOnly: Bool { library.current.map { needsManual.contains($0.id) } ?? false }
@@ -340,13 +379,22 @@ enum AccessFailure: Error {
         if !journal.readable { note = "恢复记录无法读取。请先核实上次操作，暂时只允许检查。" }
     }
 
-    @discardableResult func replace(_ next: LibraryState) -> Bool {
+    @discardableResult func replace(_ proposed: LibraryState) -> Bool {
         guard !committed else { return false }
+        var next = proposed
+        for index in next.devices.indices {
+            let device = next.devices[index]
+            if let old = library.devices.first(where: { $0.id == device.id }),
+                !old.samePlan(device) || old.controllerKey != device.controllerKey {
+                next.devices[index].wifiRecovery = nil
+            }
+        }
         for old in library.devices where journal.get(old.id) != nil {
             guard let changed = next.devices.first(where: { $0.id == old.id }),
                 old.pin == changed.pin, old.user == changed.user, old.host == changed.host,
                 old.receiverKey == changed.receiverKey,
-                old.recovery == changed.recovery
+                old.recovery == changed.recovery, old.controllerKey == changed.controllerKey,
+                journal.get(old.id)?.isWiFi != true || (old.samePlan(changed) && old.wifiRecovery == changed.wifiRecovery)
             else {
                 note = "请先核实并结束未决操作。"
                 return false
@@ -384,6 +432,14 @@ enum AccessFailure: Error {
         library.put(d)
         snapshot = d
         if !services.persist(library) { note = "设备状态仅在本次运行中有效，请检查存储。" }
+    }
+    /// 可信列表已明确拒绝本机，或接收端身份改变时，重新授权也必须重新实测。
+    private func invalidateWiFiProof(_ grant: PairingState) {
+        guard grant == .denied || grant == .changed, var d = library.current, d.wifiRecovery != nil else { return }
+        d.wifiRecovery = nil
+        d.connectionTestedAt = nil
+        resetDesktop()
+        record(d)
     }
     func cancel() {
         refreshingPresence = false
@@ -468,6 +524,11 @@ enum AccessFailure: Error {
         stage = .checking
         worker = Task {
             guard current(token) else { return }
+            if !review, let host = pending?.wifiHost {
+                guard let local = d.localTarget(host), await confirmLocalLock(local, token) else { return }
+                await authenticate(token, d, quick: quick, save: save && !d.saved && !quick, input: input, local: local)
+                return
+            }
             let result = await services.verify(d)
             guard current(token) else { return }
             if result == .unavailable && !review {
@@ -514,6 +575,8 @@ enum AccessFailure: Error {
         case .verified:
             if review {
                 d.identityBlocked = false
+                d.wifiRecovery = nil
+                d.connectionTestedAt = nil
                 d.drillAt = nil
                 d.drillRoute = nil
                 evidence = nil
@@ -527,6 +590,8 @@ enum AccessFailure: Error {
             trialReturn = nil
             resetDesktop()
             d.identityBlocked = true
+            d.wifiRecovery = nil
+            d.connectionTestedAt = nil
             d.drillAt = nil
             d.drillRoute = nil
             record(d)
@@ -594,18 +659,22 @@ enum AccessFailure: Error {
 
     private func authenticate(
         _ token: UUID, _ d: Device, quick: Bool,
-        save: Bool, input: () -> String
+        save: Bool, input: () -> String, local: Device? = nil
     ) async {
         stage = .authorizing
+        var resumeLocal = false
         defer {
             if token == request {
                 services.invalidate()
                 resetInput = UUID()
                 stage = .idle
+                if resumeLocal, !paused, let current = library.current, let ticket = pending {
+                    resumeWiFi(current, ticket, wait: true)
+                }
             }
         }
         do {
-            let once = try await services.authorize(d, quick, save, input)
+            let once = try await services.authorize(local ?? d, quick, save, input)
             guard current(token) else { return }
             services.invalidate()
             resetInput = UUID()
@@ -614,13 +683,20 @@ enum AccessFailure: Error {
             }
             let previous = pending
             var next = RecoveryRecord(action: .unlock, started: Date(), route: RoutePlanner.select(d))
-            next.origin = previous?.origin
-            next.restartAt = previous?.started
-            next.restartRoute = previous?.route
+            if let local {
+                guard var ticket = previous, ticket.wifiHost == local.host, ticket.unlockRequestedAt == nil,
+                    await confirmLocalLock(local, token) else { return }
+                ticket.unlockRequestedAt = Date()
+                next = ticket
+            } else {
+                next.origin = previous?.origin
+                next.restartAt = previous?.started
+                next.restartRoute = previous?.route
+            }
             guard updateTask(next) else { return }
             stage = .sending
             note = "正在提交解锁请求，等待结果。"
-            let result = await services.submit(d, once)
+            let result = await services.submit(local ?? d, once)
             guard current(token), var updated = snapshot else { return }
             outcome = result
             note = ""
@@ -628,14 +704,17 @@ enum AccessFailure: Error {
             if [.normal, .unlocked, .uncertain].contains(result) {
                 var ticket = pending
                 ticket?.receipt = result.rawValue
-                _ = updateTask(ticket)
+                guard updateTask(ticket) else { return }
                 evidence = nil
                 checkedAt = nil
+                resumeLocal = local != nil
             } else {
                 _ = updateTask(previous)
             }
             if result == .wrongKey {
                 updated.identityBlocked = true
+                updated.wifiRecovery = nil
+                updated.connectionTestedAt = nil
                 updated.drillAt = nil
                 updated.drillRoute = nil
                 record(updated)
@@ -645,7 +724,7 @@ enum AccessFailure: Error {
                 note = "请核对本次结果，手动检查启动状态。"
                 return
             }
-            if save && (result == .normal || result == .unlocked) {
+            if save && (result == .unlocked || (result == .normal && local == nil)) {
                 stage = .saving
                 let saved = await services.enroll(updated, once)
                 guard current(token) else { return }
@@ -656,9 +735,13 @@ enum AccessFailure: Error {
                     record(updated)
                 } else {
                     note = "未能写入钥匙串。请检查签名、权限或旧记录。"
+                    if var ticket = pending, ticket.isWiFi {
+                        ticket.saveFailed = true
+                        guard updateTask(ticket) else { resumeLocal = false; return }
+                    }
                 }
             }
-            if !paused && [.unlocked, .normal, .uncertain].contains(result) {
+            if !paused && local == nil && [.unlocked, .normal, .uncertain].contains(result) {
                 monitor.start(updated, repeating: true)
             }
         } catch {
@@ -693,8 +776,9 @@ enum AccessFailure: Error {
     }
 
     var canReportLocalUnlock: Bool {
-        guard let ticket = pending, ticket.isRehearsal, ticket.assisted != true,
-            ticket.interrupted != nil || ticket.rehearsalFailure != nil || ticket.restartVerifiedAt != nil,
+        guard let ticket = pending, ticket.isRehearsal || ticket.isWiFi, ticket.assisted != true,
+            ticket.interrupted != nil || ticket.rehearsalFailure != nil || ticket.restartVerifiedAt != nil
+                || (ticket.isWiFi && ticket.acknowledged && stage == .idle),
             stage == .idle || stage == .recovering, let d = library.current,
             d.identityBlocked != true, evidence != .receiverChanged,
             ticket.route == RoutePlanner.select(d), ticket.origin?.count == 32 else { return false }
@@ -703,7 +787,7 @@ enum AccessFailure: Error {
 
     /// 现场输入密码后停止等待登录前的共享。只核实重启结果，绝不重发命令。
     func reportLocalUnlock() {
-        guard canReportLocalUnlock, var ticket = pending, let d = library.current,
+        guard canReportLocalUnlock, var ticket = pending, var d = library.current,
             let origin = ticket.origin else { return }
         if stage == .recovering { cancel() }
         ticket.assisted = true
@@ -711,6 +795,10 @@ enum AccessFailure: Error {
         trialReturn = nil
         resetDesktop()
         guard updateTask(ticket) else { return }
+        if ticket.isWiFi, d.wifiRecovery?.completedAt != nil {
+            d.wifiRecovery?.completedAt = nil
+            record(d)
+        }
         if ticket.restartVerifiedAt != nil && online() && permission == .allowed && confirmedBoot != nil {
             finishAssistedRestart(ticket)
         } else {
@@ -722,6 +810,7 @@ enum AccessFailure: Error {
         guard ticket == pending, ticket.assisted == true, let verified = ticket.restartVerifiedAt,
             var d = library.current, !busy, online(), permission == .allowed else { return }
         d.lastAssistedRestart = verified
+        d.wifiRecovery?.completedAt = nil
         var next = library
         next.put(d)
         guard services.persist(next) else {
@@ -752,6 +841,8 @@ enum AccessFailure: Error {
                     d.drillAt = nil
                     d.drillRoute = nil
                     d.observedReturn = nil
+                    d.wifiRecovery = nil
+                    d.connectionTestedAt = nil
                     record(d)
                 }
             }
@@ -769,6 +860,12 @@ enum AccessFailure: Error {
             d.identityBlocked != true, let ticket = pending,
             ticket.route == RoutePlanner.select(d), let old = ticket.origin, old.count == 32
         else { return }
+        if ticket.isWiFi {
+            guard !coolingDown else { return }
+            if ticket.assisted == true { recheckRehearsal(d, origin: old) }
+            else { resumeWiFi(d, ticket) }
+            return
+        }
         if ticket.isRehearsal {
             inspect(wait: true)
             return
@@ -806,6 +903,7 @@ enum AccessFailure: Error {
             if let ip = await services.resolve(name), current(token), Route.isDirectIP(ip), ip != d.host {
                 target.host = ip
                 target.connectionTestedAt = nil
+                target.wifiRecovery = nil
                 if target.valid { check = await services.verify(target) }
             }
         }
@@ -865,6 +963,7 @@ enum AccessFailure: Error {
             _ = noteEvidence(.receiverChanged)
             return nil
         }
+        invalidateWiFiProof(grant)
         evidence = online ? .system : .unknown
         return online ? marker : nil
     }
@@ -898,6 +997,10 @@ enum AccessFailure: Error {
     func inspect(wait: Bool = false) {
         guard stage == .idle, let d = library.current, d.valid, d.identityBlocked != true,
             wait || !coolingDown else { return }
+        if let ticket = pending, ticket.isWiFi {
+            reconcile()
+            return
+        }
         if let ticket = pending, ticket.isRehearsal {
             resumeRehearsal(d, ticket)
             return
@@ -1129,7 +1232,8 @@ enum AccessFailure: Error {
 
     /// 兼容 0.7.5 已超时的记录。迟到的回执只能证明新启动，不能补作登录前的证据。
     private func recheckRehearsal(_ d: Device, origin: Data) {
-        guard stage == .idle, pending?.isRehearsal == true, evidence != .receiverChanged else { return }
+        guard stage == .idle, pending?.isRehearsal == true || pending?.isWiFi == true,
+            evidence != .receiverChanged else { return }
         let token = UUID()
         request = token
         snapshot = d
@@ -1375,6 +1479,7 @@ enum AccessFailure: Error {
                 guard current(token) else { return }
                 permission = grant
                 guard marker == origin, grant == .allowed, online() else {
+                    invalidateWiFiProof(grant)
                     evidence = grant == .changed ? .receiverChanged : nil
                     checkedAt = nil
                     testFailure = grant == .denied ? "配对已撤销，请重新扫码。"
@@ -1382,13 +1487,33 @@ enum AccessFailure: Error {
                     return
                 }
                 note = "已发送连接测试，正在等待 Mac 回执"
-                let result = await services.testConnection(target, key, origin)
+                let (result, addresses) = await services.testConnection(target, key, origin)
                 guard current(token) else { return }
                 switch result {
                 case .accepted:
                     var verified = target
-                    verified.connectionTestedAt = Date()
                     note = ""
+                    if target.directTailscale && target.recovery == .managed {
+                        verified.wifiRecovery = nil
+                        note = addresses.isEmpty ? "请更新 Mac 端并确认已连接局域网，再测试连接。"
+                            : "未核实局域网恢复地址。请让两端连接同一 Wi-Fi，允许本地网络访问后重新测试。"
+                        // 仅在原 Mac 仍报告相同地址时保留离线的 Wi-Fi 记录。它不能授权当前蜂窝线路。
+                        if let previous = target.wifiRecovery, addresses.contains(previous.host),
+                            !services.onWiFi(previous.host) {
+                            verified.wifiRecovery = previous
+                            note = "Tailscale 测试通过。回到 Mac 所在的 Wi-Fi 后才能使用局域网恢复。"
+                        }
+                        for ip in addresses where services.onWiFi(ip) {
+                            guard let local = target.localTarget(ip) else { continue }
+                            let check = await services.verify(local)
+                            guard current(token) else { return }
+                            guard check == .verified, services.onWiFi(ip) else { continue }
+                            verified.wifiRecovery = target.wifiRecovery?.host == ip ? target.wifiRecovery : WiFiRecovery(host: ip)
+                            note = "已核实同一 Wi-Fi 下的 Mac，恢复地址已自动保存。"
+                            break
+                        }
+                    }
+                    verified.connectionTestedAt = Date()
                     record(verified)
                     evidence = .system
                     checkedAt = Date()
@@ -1429,6 +1554,7 @@ enum AccessFailure: Error {
 
     private func sendRestart(expected: Device, rehearsal: Bool) {
         guard let d = library.current, d == expected else { return }
+        let wifiHost = rehearsal || !d.readyForRestart ? d.wifiRecovery?.host : nil
         let token = UUID()
         resetDesktop()
         request = token
@@ -1483,17 +1609,22 @@ enum AccessFailure: Error {
             guard current(token) else { return }
             permission = grant
             guard grant == .allowed else {
+                invalidateWiFiProof(grant)
                 stage = .idle
                 note = grant == .denied ? "授权已撤销，请重新扫码配对。" : "未确认本机重启权限，请在 Mac 上核对可信设备。"
                 return
             }
             if d.recovery == .managed {
-                let ready = await services.screen(d.endpoint)
-                guard current(token) else { return }
-                guard ready else {
-                    stage = .idle
-                    note = "未检测到屏幕共享，请在 Mac 的共享设置开启后再试。"
-                    return
+                if let wifiHost {
+                    guard await verifyLocalTarget(d, host: wifiHost, token: token) else { return }
+                } else {
+                    let ready = await services.screen(d.endpoint)
+                    guard current(token) else { return }
+                    guard ready else {
+                        stage = .idle
+                        note = "未检测到屏幕共享，请在 Mac 的共享设置开启后再试。"
+                        return
+                    }
                 }
                 transitionSeen = false
                 trialReturn = nil
@@ -1507,12 +1638,16 @@ enum AccessFailure: Error {
                 services.invalidate()
                 stage = .checking
                 note = "确认接收端仍在线，正在核对启动标识。"
+                if let wifiHost {
+                    guard await verifyLocalTarget(d, host: wifiHost, token: token) else { return }
+                }
                 let latestMarker = await services.bootMarker(d)
                 guard current(token) else { return }
                 let latestGrant = await services.permission(d)
                 guard current(token) else { return }
                 permission = latestGrant
                 guard latestGrant == .allowed, latestMarker == marker, online() else {
+                    invalidateWiFiProof(latestGrant)
                     let reason: String
                     if latestGrant == .changed { reason = "接收端身份变化，请在 Mac 上核实。" }
                     else if latestGrant == .denied { reason = "这台手机的权限已撤销，请重新扫码配对。" }
@@ -1524,6 +1659,10 @@ enum AccessFailure: Error {
                     stopRestart("未发送重启请求。" + reason)
                     return
                 }
+                if let wifiHost, !services.onWiFi(wifiHost) {
+                    stopRestart("Wi-Fi 已切换，未发送重启请求。")
+                    return
+                }
                 guard key.count == 32 else {
                     stopRestart("未发送重启请求。本机配对密钥无效，请重新配对。")
                     return
@@ -1531,7 +1670,7 @@ enum AccessFailure: Error {
                 guard updateTask(
                         RecoveryRecord(
                             action: .restart, started: Date(), route: RoutePlanner.select(d),
-                            origin: marker, rehearsal: rehearsal ? true : nil))
+                            origin: marker, rehearsal: rehearsal ? true : nil, wifiHost: wifiHost))
                 else {
                     stopRestart("未发送重启请求。" + note)
                     return
@@ -1578,7 +1717,9 @@ enum AccessFailure: Error {
                     : "尚未收到回执，正在核实设备状态，不会重复发送。"
                 let tracked = snapshot ?? d
                 worker = Task {
-                    if tracked.recovery == .managed {
+                    if wifiHost != nil, let ticket = pending {
+                        await followWiFi(token, tracked, ticket, wait: true)
+                    } else if tracked.recovery == .managed {
                         await waitForDesktop(token, tracked, trial: rehearsal, interrupted: false)
                     } else {
                         await follow(token, tracked, wait: true, afterRestart: true)
@@ -1590,5 +1731,220 @@ enum AccessFailure: Error {
                 stopRestart("未发送重启请求。" + ((error as? AccessFailure) ?? .denied).restartReason)
             }
         }
+    }
+}
+
+// MARK: - 同一 Wi-Fi 恢复
+
+extension ConnectionCoordinator {
+    /// 身份确认前后都检查当前网络、原指纹及明确的锁盘提示，禁止从在线或未知状态提交。
+    private func confirmLocalLock(_ local: Device, _ token: UUID) async -> Bool {
+        guard current(token) else { return false }
+        stage = .checking
+        note = "正在确认文件保险箱状态。"
+        guard services.onWiFi(local.host) else {
+            stage = .idle
+            note = "Wi-Fi 已切换，未提交解锁请求。"
+            return false
+        }
+        let check = await services.verify(local)
+        guard current(token), let original = library.current else { return false }
+        guard check == .verified else {
+            _ = accept(check, original)
+            return false
+        }
+        let boot = await services.evidence(local)
+        guard current(token), noteEvidence(boot) else { return false }
+        guard boot == .locked, services.onWiFi(local.host), canUnlock else {
+            note = "网络或锁定状态已变化，未提交解锁请求。请复查。"
+            stage = .idle
+            return false
+        }
+        return true
+    }
+
+    /// 原配对负责下发和最终核验，本地地址只用于确认这台 Mac、解锁和登录桌面。
+    private func verifyLocalTarget(_ d: Device, host: String, token: UUID) async -> Bool {
+        guard current(token), d.wifiRecovery?.host == host, let local = d.localTarget(host),
+            services.onWiFi(host) else {
+            if current(token) { stopRestart("未连接已验证的 Wi-Fi，未发送重启请求。") }
+            return false
+        }
+        let result = await services.verify(local)
+        guard current(token) else { return false }
+        guard result == .verified, services.onWiFi(host) else {
+            stopRestart(result == .mismatch ? "局域网地址的主机身份不符，已停止。请重新测试连接。"
+                : "未连通局域网恢复地址，未发送重启请求。请连接同一 Wi-Fi 并重新测试。")
+            return false
+        }
+        let ready = await services.wifiScreen(host)
+        guard current(token) else { return false }
+        guard ready, services.onWiFi(host) else {
+            stopRestart("未能通过 Wi-Fi 连接屏幕共享，未发送重启请求。请核对网络和 Mac 共享设置。")
+            return false
+        }
+        return true
+    }
+
+    private func resumeWiFi(_ d: Device, _ ticket: RecoveryRecord, wait: Bool = false) {
+        guard stage == .idle, !committed, pending == ticket, ticket.origin?.count == 32,
+            ticket.route == RoutePlanner.select(d), ticket.wifiHost == d.wifiRecovery?.host,
+            d.directTailscale, d.recovery == .managed, d.identityBlocked != true,
+            evidence != .receiverChanged else {
+            note = "恢复地址或配对已失效，请核实 Mac 现状，结束跟踪后重新测试连接。"
+            return
+        }
+        let token = UUID()
+        request = token
+        snapshot = d
+        paused = false
+        stage = .checking
+        note = "正在复查局域网连接，不会重发请求。"
+        worker = Task {
+            await followWiFi(token, d, ticket, wait: wait)
+        }
+    }
+
+    private func followWiFi(_ token: UUID, _ d: Device, _ initial: RecoveryRecord, wait: Bool) async {
+        guard current(token) else { return }
+        defer {
+            if request == token {
+                stage = .idle
+                if !wait && !canUnlock && trialReturn == nil { throttle() }
+            }
+        }
+        guard let ip = initial.wifiHost, let local = d.localTarget(ip), ip == d.wifiRecovery?.host,
+            let origin = initial.origin, origin.count == 32 else {
+            note = "恢复地址或原启动记录失效，请在现场核实。"
+            return
+        }
+        var ticket = initial
+        trialReturn = nil
+        confirmedBoot = nil
+        transitionSeen = ticket.interrupted != nil
+        originalBoot = origin
+        evidence = nil
+        checkedAt = nil
+        resetDesktop()
+        let start = ticket.unlockRequestedAt ?? ticket.started
+        let remaining = max(0, min(240, 240 - Date().timeIntervalSince(start)))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(remaining))
+        let polling = ticket.returned == nil && remaining > 0 && (wait || ticket.unlockRequestedAt == nil)
+        for attempt in 0..<(polling ? 48 : 1) {
+            guard current(token) else { return }
+            if polling {
+                stage = ticket.interrupted == nil ? .awaitingRestart : .recovering
+                note = ticket.interrupted == nil ? "等待 Mac 断开原连接，请留意倒计时。"
+                    : (ticket.unlockRequestedAt == nil ? "正在通过 Wi-Fi 等待 Mac 启动。" : "解锁请求已提交，正在等待屏幕共享。")
+                if wait || attempt > 0 { await services.rest() }
+            }
+            guard current(token) else { return }
+            guard services.onWiFi(ip) else {
+                note = "请重新连接 Mac 所在的 Wi-Fi，再点复查。不会切换到蜂窝网络。"
+                return
+            }
+            let check = await services.verify(local)
+            guard current(token) else { return }
+            if check == .unavailable {
+                evidence = .down
+                checkedAt = Date()
+                if ticket.interrupted == nil && services.onWiFi(ip) {
+                    ticket.interrupted = Date()
+                    transitionSeen = true
+                    guard updateTask(ticket) else { return }
+                }
+                if ContinuousClock.now >= deadline { break }
+                continue
+            }
+            guard check == .verified else {
+                _ = accept(check, d)
+                return
+            }
+            guard services.onWiFi(ip) else { note = "Wi-Fi 已切换，请返回原网络复查。"; return }
+            let boot = await services.evidence(local)
+            guard current(token) else { return }
+            guard services.onWiFi(ip) else { note = "Wi-Fi 已切换，请返回原网络复查。"; return }
+            if boot == .down {
+                if ContinuousClock.now >= deadline { break }
+                continue
+            }
+            guard noteEvidence(boot) else { return }
+            if boot == .locked {
+                // 从已核验的运行态变为同一主机的明确锁定态，也能覆盖切后台错过断开的情况。
+                if ticket.interrupted == nil {
+                    ticket.interrupted = Date()
+                    transitionSeen = true
+                    guard updateTask(ticket) else { return }
+                }
+                if ticket.unlockRequestedAt == nil {
+                    note = ""
+                    return
+                }
+                note = "已提交过解锁请求，结果待核实。不会重复提交。"
+                if ticket.receipt != Outcome.unlocked.rawValue || !polling || ContinuousClock.now >= deadline { return }
+                continue
+            }
+            guard ticket.interrupted != nil else {
+                if ContinuousClock.now >= deadline { break }
+                continue
+            }
+            let ready = await services.wifiScreen(ip)
+            guard current(token) else { return }
+            guard ready else {
+                if ContinuousClock.now >= deadline { break }
+                continue
+            }
+            guard services.onWiFi(ip) else { note = "Wi-Fi 已切换，请返回原网络复查。"; return }
+            desktopEndpoint = ip
+            desktopChecked = Date()
+            if ticket.returned == nil {
+                ticket.returned = Date()
+                guard updateTask(ticket) else { return }
+            }
+            stage = .checking
+            note = "已检测到屏幕共享，正在核实 Mac 上的归航。"
+            let marker = await services.bootMarker(d)
+            guard current(token) else { return }
+            guard services.onWiFi(ip) else { note = "Wi-Fi 已切换，请返回原网络复查。"; return }
+            guard let marker, marker.count == 32 else {
+                note = "请用手机登录 Mac 桌面，等归航和 Tailscale 启动后返回复查。"
+                return
+            }
+            guard marker != origin else {
+                resetDesktop()
+                note = "启动标识未变化，暂时不能确认已重启。请核对 Mac 上的提示。"
+                return
+            }
+            let grant = await services.permission(d)
+            guard current(token) else { return }
+            permission = grant
+            guard grant == .allowed, services.onWiFi(ip) else {
+                if grant == .changed { _ = noteEvidence(.receiverChanged) }
+                else { invalidateWiFiProof(grant) }
+                note = "配对权限或 Wi-Fi 未通过复查，无法确认恢复。"
+                return
+            }
+            evidence = .system
+            checkedAt = Date()
+            if ticket.restartVerifiedAt == nil {
+                ticket.restartVerifiedAt = Date()
+                guard updateTask(ticket) else { return }
+            }
+            guard ticket.acknowledged else { note = "已核实新启动，但未收到原重启回执，无法登记。"; return }
+            guard ticket.unlockRequestedAt != nil, ticket.receipt == Outcome.unlocked.rawValue else {
+                note = "已核实重启，缺少手机解锁成功回执。若在 Mac 上输入过密码，请记录现场解锁。本次不能登记 Wi-Fi 演练。"
+                return
+            }
+            guard let returned = ticket.returned, (0..<1200).contains(Date().timeIntervalSince(returned)) else {
+                note = "已确认重启，桌面确认已超过 20 分钟。本次不登记。"
+                return
+            }
+            trialReturn = returned
+            confirmedBoot = marker
+            note = "Mac 已重启，归航已恢复。请确认你全程只用手机登录并操作了桌面。"
+            return
+        }
+        note = ticket.interrupted == nil ? "未观察到重启，请检查倒计时是否取消或有文稿未保存。"
+            : "尚未恢复。请检查 Mac 是否已联网或需要现场解锁，再点复查。"
     }
 }

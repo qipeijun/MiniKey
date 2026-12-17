@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"net"
 	"testing"
 	"time"
@@ -58,12 +59,16 @@ func TestPairingInvitation(t *testing.T) {
 		t.Fatal("existing trust")
 	}
 	// 复用现场申请并确认的同一对测试身份。测试指令不能关闭监听或占用重启队列。
-	if sendToReceiver(addr, peer, seed, testActionFor(true), other) != receiverReady ||
+	var reply [128]byte
+	if requestReply(addr, peer, seed, testActionFor(true), other, reply[:]) != receiverReady ||
+		!bytes.Equal(bytes.TrimRight(reply[:], "\x00"), recoveryAddresses()) ||
 		!takeConnectionTest() || takeConnectionTest() || r.state() != 1 {
 		t.Fatal("测试应只返回一次回执，且不排队重启")
 	}
-	if sendToReceiver(addr, peer, seed, testActionFor(false), other) == receiverReady ||
-		sendToReceiver(addr, peer, seed, testActionFor(true), token) == receiverReady ||
+	clear(reply[:])
+	if requestReply(addr, peer, seed, testActionFor(false), other, reply[:]) == receiverReady ||
+		requestReply(addr, peer, seed, testActionFor(true), token, reply[:]) == receiverReady ||
+		reply != [128]byte{} ||
 		takeConnectionTest() || r.state() != 1 {
 		t.Fatal("模式或启动标识不符时不得回执")
 	}

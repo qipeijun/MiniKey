@@ -70,6 +70,11 @@ import SwiftUI
                     flow: flow,
                     onRegisterRequest: { drill = d },
                     onRevokeDrill: { revokeDrill(d) },
+                    onRevokeWiFi: {
+                        var next = d
+                        next.wifiRecovery?.completedAt = nil
+                        _ = update(next)
+                    },
                     onEditDevice: {
                         reset()
                         openImportInEditor = false
@@ -147,18 +152,20 @@ import SwiftUI
             Text("\(target.name)（\(target.host)）将真实重启。请保存文稿，确保能在现场解锁文件保险箱。验证身份后，Mac 有约 10 秒可取消。")
         }
         .alert(
-            "登记已完成的外网演练？",
+            flow.pending?.isWiFi == true ? "确认全程只用手机恢复？" : "登记已完成的外网演练？",
             isPresented: Binding(get: { drill != nil }, set: { if !$0 { drill = nil } }),
             presenting: drill
         ) { target in
-            Button("我已完成外网重启并恢复桌面") {
+            Button(flow.pending?.isWiFi == true ? "我已用手机操作 Mac 桌面" : "我已完成外网重启并恢复桌面") {
                 flow.registerDrill(target)
                 syncDefaultTab(for: flow.library.current)
             }
             Button("尚未验证", role: .cancel) {}
         } message: { target in
             Text(
-                target.recovery == .managed
+                flow.pending?.isWiFi == true
+                    ? "仅在没有到 Mac 前输入密码，并已用手机登录和操作桌面时确认。仅开启同一 Wi-Fi 下的重启。"
+                    : target.recovery == .managed
                     ? "只有全程无需在 Mac 前输入密码，并且已从外网看到登录窗口、远程登录并操作桌面，才可确认。若在现场解锁过，请选「尚未验证」。"
                     : "确认通过独立中转从外网实际完成了重启、解锁和进入桌面。仅当前可达不能证明重启后可恢复。")
         }
@@ -233,8 +240,9 @@ import SwiftUI
 
                         if d.valid {
                             coreArea(d).id("unlock")
-                            if flow.pending?.isRehearsal == true && (d.identityBlocked == true || flow.evidence == .receiverChanged) {
-                                Button("结束演练", role: .destructive) { finish = true }
+                            if let ticket = flow.pending, ticket.isRehearsal || ticket.isWiFi,
+                                d.identityBlocked == true || flow.evidence == .receiverChanged {
+                                Button(ticket.isRehearsal ? "结束演练" : "结束跟踪", role: .destructive) { finish = true }
                                     .disabled(flow.busy)
                             }
 
@@ -331,7 +339,15 @@ import SwiftUI
         return VStack(alignment: .leading, spacing: 14) {
             if d.hasReceiver {
                 HStack {
-                    if flow.pending?.isRehearsal == true {
+                    if flow.pending?.assisted == true {
+                        Text("已在现场解锁 · 等待核实重启")
+                    } else if flow.permission == .denied {
+                        Text("配对已撤销")
+                    } else if flow.pending?.isWiFi == true {
+                        Text(flow.wifiReachable(d) ? "同一 Wi-Fi 恢复" : "请重新连接 Mac 所在的 Wi-Fi")
+                    } else if d.wifiReady && !d.readyForRestart {
+                        Text(flow.wifiReachable(d) ? "仅限同一 Wi-Fi 重启" : "请连接 Mac 所在的 Wi-Fi")
+                    } else if flow.pending?.isRehearsal == true {
                         Text(flow.pending?.rehearsalFailure == nil ? "现场重启演练 · 日常重启待验证" : "日常远程重启未开启")
                     } else if d.lastAssistedRestart != nil && !d.readyForRestart && flow.permission == .allowed {
                         Text("上次需现场解锁 · 日常重启未开启")
@@ -491,13 +507,13 @@ import SwiftUI
                     } label: {
                         HStack(spacing: 5) {
                             Image(
-                                systemName: d.rehearsed
+                                systemName: d.rehearsed || d.wifiReady
                                     ? "checkmark.seal.fill"
                                     : (d.recovery == .untested ? "lock.shield" : "exclamationmark.circle")
                             )
                             .font(.caption2)
                             .foregroundStyle(
-                                d.rehearsed
+                                d.rehearsed || d.wifiReady
                                     ? Color(red: 0.40, green: 0.95, blue: 0.62)
                                     : (d.recovery == .untested
                                         ? .white.opacity(0.85) : Color(red: 1.0, green: 0.80, blue: 0.35))
@@ -580,6 +596,8 @@ import SwiftUI
         case .gateway: return d.rehearsed ? "局域网或子网路由 · 已演练" : "局域网或子网路由 · 未演练"
         case .managed:
             if d.rehearsed { return "单机模式 · 已演练" }
+            if d.wifiReady { return "Wi-Fi 恢复已验证" }
+            if d.wifiRecovery != nil { return "Wi-Fi 恢复待验证" }
             if d.lastAssistedRestart != nil || flow.pending?.assisted == true { return "单机模式 · 需现场解锁" }
             return flow.pending?.isRehearsal == true ? "单机模式" : "单机模式 · 未演练"
         }
@@ -734,7 +752,7 @@ import SwiftUI
 
     // 状态：日常待命主操作舱
     private func idleActionDeck(_ d: Device) -> some View {
-        let supportsRestart = d.hasReceiver && d.readyForRestart
+        let supportsRestart = d.hasReceiver && (d.readyForRestart || d.wifiReady)
 
         return VStack(alignment: .leading, spacing: 14) {
             // 若有最新状态回执或说明，以轻横幅形式置顶反馈，避免与主按钮混在一起
@@ -834,7 +852,7 @@ import SwiftUI
                 }
             }
 
-            if d.directTailscale && !d.readyForRestart {
+            if d.directTailscale && !d.readyForRestart && !d.wifiReady {
                 if d.recovery == .untested {
                     Text("当前只测试连接。需要远程重启时，在 Mac「接收重启 → 更新地址」配置单机恢复，再扫码同步。")
                         .font(.caption).foregroundStyle(.secondary)
@@ -855,17 +873,29 @@ import SwiftUI
                         Button("打开设备设置") { openImportInEditor = false; draft = d }
                     } else if flow.online() && flow.permission == .allowed {
                         Divider()
-                        if let verified = d.lastAssistedRestart {
+                        if d.wifiRecovery != nil {
+                            Label("同一 Wi-Fi 恢复", systemImage: "wifi").font(.headline)
+                            if flow.wifiReachable(d) {
+                                Text("请留在 Mac 旁，先保存文稿。重启后按提示解锁文件保险箱，再用" + (isPhone ? " Jump Desktop " : "屏幕共享") + "登录。")
+                                    .font(.callout).foregroundStyle(.secondary)
+                                PrimaryActionButton(title: "同一 Wi-Fi 重启演练", systemImage: "arrow.clockwise",
+                                    role: .destructive, disabled: !flow.canStartRehearsal || !Vault.supported) {
+                                    onSiteTarget = d
+                                }
+                            } else {
+                                Text("请连接 Mac 所在的 Wi-Fi。地址变更后重新测试连接。").font(.callout)
+                            }
+                        } else if let verified = d.lastAssistedRestart {
                             Label("上次重启已核实 · " + verified.formatted(date: .abbreviated, time: .shortened),
                                 systemImage: "checkmark.circle.fill").font(.subheadline.weight(.semibold))
-                            Text("这台 Mac 登录后才恢复连接。只有这一台设备时，请保留现场协助。登录时自动启动应用无法在登录前连上 Tailscale。")
+                            Text("上次需要现场解锁。两端更新后，连接同一 Wi-Fi 并重新测试连接，即可自动获取局域网恢复地址。")
                                 .font(.callout).foregroundStyle(.secondary)
                             DisclosureGroup("已解决登录前联网和解锁问题，再次演练") {
                                 rehearsalActions(d)
                             }
                         } else {
-                            Text("首次重启，请留在 Mac 旁").font(.headline)
-                            rehearsalActions(d)
+                            Text("升级两端并在同一 Wi-Fi 下重新测试连接，自动获取恢复地址。")
+                            DisclosureGroup("已验证登录前联网，使用外网演练") { rehearsalActions(d) }
                         }
                     }
                 }
@@ -952,7 +982,11 @@ import SwiftUI
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
-            if !d.rehearsed {
+            if d.wifiReady && !d.readyForRestart {
+                Text(flow.wifiReachable(d) ? "仅限同一 Wi-Fi。重启前会再次核对局域网连接和屏幕共享。"
+                    : "当前不在已验证的局域网，请连接 Mac 所在的 Wi-Fi。")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if !d.rehearsed {
                 Button {
                     showDrillSheet = true
                 } label: {
@@ -975,7 +1009,7 @@ import SwiftUI
             }
 
             PrimaryActionButton(
-                title: "重启并恢复连接 · \(Vault.label)",
+                title: d.wifiReady && !d.readyForRestart ? "同一 Wi-Fi 重启 · \(Vault.label)" : "重启并恢复连接 · \(Vault.label)",
                 systemImage: "arrow.clockwise",
                 role: .destructive,
                 disabled: !flow.canRestart || !Vault.supported
@@ -985,7 +1019,7 @@ import SwiftUI
                 flow.requestRestart(expected: d)
             }
 
-            if d.recovery == .managed {
+            if d.recovery == .managed && d.readyForRestart {
                 Text("单机模式依赖外部认证重启与登录前联网，归航无法校验外部授权是否仍有效。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1271,8 +1305,11 @@ import SwiftUI
 
     private func openDesktop(_ d: Device) {
         if d.recovery == .managed {
-            guard flow.mayOpen(d), let url = d.desktopURL(isPhone: isPhone) else {
-                flow.report("请先点「仅检查状态」重新核验主机和屏幕共享。")
+            guard flow.mayOpen(d), let host = flow.desktopEndpoint,
+                let target = host == d.host ? d : d.localTarget(host),
+                let url = target.desktopURL(isPhone: isPhone) else {
+                flow.report(flow.pending?.isWiFi == true ? "请点「复查恢复进度」重新核验 Wi-Fi 和屏幕共享。"
+                    : "请先点「仅检查状态」重新核验主机和屏幕共享。")
                 return
             }
             openURL(url) { ok in
@@ -1328,6 +1365,7 @@ import SwiftUI
             if !old.samePlan(d) || old.controllerKey != d.controllerKey {
                 d.connectionTestedAt = nil
                 d.lastAssistedRestart = nil
+                d.wifiRecovery = nil
                 d.registeredBoot = nil
                 d.observedReturn = nil
                 d.drillAt = nil

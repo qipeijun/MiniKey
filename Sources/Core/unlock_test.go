@@ -56,6 +56,7 @@ func TestLocalProtocol(t *testing.T) {
 		{"success", Unlocked, 1}, {"refused", Rejected, 1}, {"disconnect", Uncertain, 1},
 		{"login", NormalLogin, 1}, {"echo", Challenge, 0}, {"different", Challenge, 0},
 		{"mismatch", WrongKey, 0}, {"repeat", Rejected, 1},
+		{"wifi-normal", Challenge, 0}, {"wifi-locked", Unlocked, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := signer(t)
@@ -83,7 +84,11 @@ func TestLocalProtocol(t *testing.T) {
 					if tc.name == "different" {
 						q = "Other:"
 					}
-					r, e := ask("", "", []string{q}, []bool{tc.name == "echo"})
+					instruction := ""
+					if tc.name == "wifi-locked" {
+						instruction = lockedNotice
+					}
+					r, e := ask("", instruction, []string{q}, []bool{tc.name == "echo"})
 					if e != nil {
 						return nil, e
 					}
@@ -91,7 +96,7 @@ func TestLocalProtocol(t *testing.T) {
 						count++
 					}
 					switch tc.name {
-					case "success":
+					case "success", "wifi-locked":
 						_, _ = ask("", "System successfully unlocked.\nYou may now use SSH to authenticate normally.", nil, nil)
 						c.Close()
 					case "disconnect":
@@ -115,7 +120,7 @@ func TestLocalProtocol(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			got := authenticate(c, l.Addr().String(), "mini", pin, "demo-only")
+			got := authenticate(c, l.Addr().String(), "mini", pin, "demo-only", tc.name == "wifi-locked" || tc.name == "wifi-normal")
 			if got != tc.result {
 				t.Errorf("result %d wanted %d", got, tc.result)
 			}

@@ -14,6 +14,7 @@ import SwiftUI
     @Binding var password: String
     @Binding var save: Bool
     @Binding var manual: Bool
+    @State private var confirmAssistance = false
     var focused: FocusState<Bool>.Binding
     let onUnlock: (Bool) -> Void
     let onOpenDesktop: () -> Void
@@ -35,6 +36,8 @@ import SwiftUI
                     step1Request(pending)
                     if pending.rehearsalFailure != nil {
                         lateRecovery(pending)
+                    } else if pending.isWiFi {
+                        if !flow.committed || flow.stage == .saving { wifiRecovery(pending) }
                     } else if flow.stage != .restarting && flow.stage != .sending {
                         step2OnlineOrUnlock(pending)
                         if !pending.isRehearsal || pending.returned != nil {
@@ -49,11 +52,19 @@ import SwiftUI
                 }
 
                 if flow.canReportLocalUnlock {
-                    Button("我已在 Mac 上输入密码", systemImage: "person.crop.circle.badge.checkmark") {
-                        flow.reportLocalUnlock()
+                    Button(pending.isWiFi ? "我用 Mac 键盘解锁了" : "我已在 Mac 上输入密码",
+                        systemImage: "person.crop.circle.badge.checkmark") {
+                        if pending.isWiFi { confirmAssistance = true }
+                        else { flow.reportLocalUnlock() }
                     }
-                    .mkGlassButtonStyle(prominent: pending.restartVerifiedAt != nil && !flow.mayRegister(device),
-                        tint: MKTheme.brand)
+                    .mkGlassButtonStyle(prominent: !pending.isWiFi && pending.restartVerifiedAt != nil && !flow.mayRegister(device),
+                        tint: pending.isWiFi ? nil : MKTheme.brand)
+                    .alert("确认在 Mac 上手动解锁？", isPresented: $confirmAssistance) {
+                        Button("记录现场解锁") { flow.reportLocalUnlock() }
+                        Button("取消", role: .cancel) {}
+                    } message: {
+                        Text("将停止手机解锁并关闭日常 Wi-Fi 重启。若只在手机上输入密码，请选「取消」。")
+                    }
                 }
 
                 Divider()
@@ -79,9 +90,10 @@ import SwiftUI
     private func header(_ pending: RecoveryRecord) -> some View {
         HStack(alignment: .top, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(pending.isRehearsal ? "现场重启演练" : (pending.action == .restart ? "重启与恢复进度" : "磁盘解锁进度"))
+                Text(pending.isWiFi ? (pending.isRehearsal ? "Wi-Fi 重启演练" : "Wi-Fi 重启与恢复")
+                    : pending.isRehearsal ? "现场重启演练" : (pending.action == .restart ? "重启与恢复进度" : "磁盘解锁进度"))
                     .font(.headline)
-                Text("\(pending.started.formatted(date: .omitted, time: .shortened)) · \(pending.route.title)")
+                Text("\(pending.started.formatted(date: .omitted, time: .shortened)) · \(pending.isWiFi ? "同一 Wi-Fi" : pending.route.title)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -91,10 +103,60 @@ import SwiftUI
             } else if pending.rehearsalFailure != nil {
                 StatusPill(title: pending.restartVerifiedAt == nil ? "待核实" : "已重启",
                     tone: pending.restartVerifiedAt == nil ? .warning : .online)
-            } else if pending.isRehearsal && pending.returned != nil {
+            } else if pending.isWiFi && !flow.wifiReachable(device) {
+                StatusPill(title: "待连接", tone: .warning)
+            } else if flow.canUnlock && flow.evidence == .locked {
+                StatusPill(title: "等待解锁", tone: .warning)
+            } else if pending.isWiFi && flow.mayOpen(device) && pending.restartVerifiedAt == nil {
+                StatusPill(title: "可登录", tone: .online)
+            } else if (pending.isRehearsal || pending.isWiFi) && pending.returned != nil {
                 StatusPill(title: flow.mayRegister(device) ? "待确认" : "待核实", tone: .warning)
             } else {
                 StatusPill(title: "跟踪中", tone: .warning)
+            }
+        }
+    }
+
+    private func wifiRecovery(_ pending: RecoveryRecord) -> some View {
+        let ready = flow.mayOpen(device)
+        let confirmed = flow.mayRegister(device)
+        return TimelineRow(state: confirmed ? .completed : (flow.busy ? .active : .attention), isLast: true) {
+            VStack(alignment: .leading, spacing: 10) {
+                if flow.busy {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text(busyDescription).font(.callout)
+                        Spacer()
+                        if !flow.committed {
+                            Button("暂停") { flow.cancel() }.mkGlassButtonStyle()
+                        }
+                    }
+                } else {
+                    if canShowInlineUnlock(pending) {
+                        Text("解锁 Mac 文件保险箱").font(.headline)
+                        Text("只提交一次 Mac 登录密码。解锁后还需要登录桌面。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        inlineUnlockBox
+                    } else if confirmed {
+                        PrimaryActionButton(title: pending.isRehearsal ? "确认已恢复桌面" : "确认恢复完成",
+                            systemImage: "checkmark.circle") {
+                            onRegisterDrill()
+                        }
+                        Button("再次打开桌面", systemImage: "desktopcomputer") { onOpenDesktop() }
+                            .mkGlassButtonStyle()
+                    } else if ready {
+                        PrimaryActionButton(title: isPhone ? "用 Jump Desktop 登录" : desktopButton,
+                            systemImage: "desktopcomputer") { onOpenDesktop() }
+                    } else if flow.note.isEmpty {
+                        Text(pending.unlockRequestedAt == nil ? "等待 Mac 恢复连接" : "等待屏幕共享恢复")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    if !confirmed && device.wifiRecovery?.host == pending.wifiHost {
+                        Button("复查恢复进度", systemImage: "arrow.clockwise") { flow.reconcile() }
+                            .mkGlassButtonStyle()
+                            .disabled(flow.coolingDown)
+                    }
+                }
             }
         }
     }
@@ -159,7 +221,14 @@ import SwiftUI
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                if let r = flow.outcome, device.identityBlocked != true {
+                if pending.isWiFi && pending.receipt == Outcome.unlocked.rawValue {
+                    Label("手机已解锁文件保险箱", systemImage: "lock.open")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if pending.saveFailed == true {
+                        Text("未能保存到本机钥匙串，下次仍需手动输入。").font(.caption).foregroundStyle(.orange)
+                    }
+                } else if let r = flow.outcome ?? pending.receipt.flatMap(Outcome.init(rawValue:)),
+                    device.identityBlocked != true {
                     Text("\(r.text.0)：\(r.text.1)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -507,7 +576,7 @@ import SwiftUI
     private func footer(_ pending: RecoveryRecord) -> some View {
         MKGlassContainer(spacing: 10) {
             HStack(spacing: 10) {
-                if pending.origin != nil && !pending.isRehearsal {
+                if pending.origin != nil && !pending.isRehearsal && !pending.isWiFi {
                     Button {
                         flow.reconcile()
                     } label: {
@@ -606,6 +675,7 @@ private struct TimelineRow<Content: View>: View {
     let flow: ConnectionCoordinator
     let onRegisterRequest: () -> Void
     let onRevokeDrill: () -> Void
+    let onRevokeWiFi: () -> Void
     let onEditDevice: () -> Void
 
     var body: some View {
@@ -617,8 +687,9 @@ private struct TimelineRow<Content: View>: View {
                             Label(device.recovery.title, systemImage: "arrow.triangle.branch")
                                 .font(.headline)
                             Spacer()
-                            if device.rehearsed {
-                                StatusPill(title: "已演练", systemImage: "checkmark.seal.fill", tone: .online)
+                            if device.rehearsed || device.wifiReady {
+                                StatusPill(title: device.rehearsed ? "已演练" : "Wi-Fi 已通过",
+                                    systemImage: "checkmark.seal.fill", tone: .online)
                             } else if device.recovery != .untested {
                                 StatusPill(title: "待演练", tone: .warning)
                             }
@@ -636,7 +707,22 @@ private struct TimelineRow<Content: View>: View {
                         .controlSize(.small)
                     }
 
-                    if device.recovery != .untested {
+                    if device.directTailscale && device.recovery == .managed {
+                        SurfaceCard(spacing: 10) {
+                            Label("同一 Wi-Fi 恢复", systemImage: "wifi").font(.headline)
+                            if device.wifiReady, let verified = device.wifiRecovery?.completedAt {
+                                Text("上次确认 · " + verified.formatted(date: .abbreviated, time: .shortened))
+                                Text("仅在 Mac 所在的 Wi-Fi 下有效，外网需单独演练。")
+                                    .font(.callout).foregroundStyle(.secondary)
+                                Button("撤销 Wi-Fi 演练记录", role: .destructive) { onRevokeWiFi() }
+                                    .disabled(flow.busy || flow.pending != nil)
+                            } else {
+                                Text("连接 Mac 所在的 Wi-Fi，在设备页测试连接，再按提示完成手机解锁和桌面登录。")
+                                    .font(.callout).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    if device.recovery != .untested && flow.pending == nil {
                         drillSection
                     }
                 }
@@ -705,7 +791,7 @@ private struct TimelineRow<Content: View>: View {
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("1. 留在目标 Mac 旁，使用外网/蜂窝网络，确认接收端在线。").font(.caption)
-                    Text("2. 这里仅观察手动重启。要从手机发起，请回设备页点「现场重启演练」。").font(.caption)
+                    Text("2. 确认外网在登录前可用，再点下方按钮，按提示用 Mac 菜单重启。").font(.caption)
                     Text("3. 观察到恢复后实际远程登录桌面，点「仅检查状态」，20 分钟内完成登记。").font(.caption)
                 }
                 .foregroundStyle(.secondary)
@@ -795,7 +881,7 @@ struct HelpSheet: View {
                         Label("先选对连接方式", systemImage: "network")
                             .font(.headline)
                         helpRow("局域网或子网路由", "通过局域网或常在线的 Tailscale 子网路由直达目标，支持重启后原生 SSH 解锁 FileVault。")
-                        helpRow("单机模式", "公司仅有一台 Mac 时使用，需另行配置外部认证重启与登录前联网，并先在现场用蜂窝网络实测。")
+                        helpRow("单机模式", "先在同一 Wi-Fi 下测试连接并演练手机解锁。外网恢复还需登录前联网和单独的外网演练。")
                         helpRow("Tailscale 直连", "可开启按需连接。未配置单机恢复时仅支持配对和检查，无法远程重启。")
                     }
 

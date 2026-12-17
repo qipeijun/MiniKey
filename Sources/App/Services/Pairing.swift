@@ -1051,7 +1051,7 @@ import SwiftUI
                     guard status == 1 else { return (status, pin, Verification.unavailable) }
                     // 已有公钥文件不代表远程登录仍在工作。只核验本机所选地址，不进行登录。
                     guard MKLocalInterface(host) == 1 else { return (status, pin, Verification.offline) }
-                    let check = Verification(rawValue: MKCheck(MKNewCheck(), host, pin)) ?? .invalid
+                    let check = Verification(rawValue: MKCheck(MKNewCheck(), host, pin, 0)) ?? .invalid
                     return (status, pin, check)
                 }.value
                 guard !Task.isCancelled else { return }

@@ -9,11 +9,13 @@ import (
 
 // Only the configured Mac's screen sharing service. Read its greeting and close.
 // No login, requests, or password reuse.
-func screenReady(host string) bool {
+func screenReady(host string, index int) bool {
 	if !internalAddress(host, true) {
 		return false
 	}
-	c, err := net.DialTimeout("tcp4", net.JoinHostPort(host, "5900"), 2400*time.Millisecond)
+	d := dialerFor(index)
+	d.Timeout = 2400 * time.Millisecond
+	c, err := d.Dial("tcp4", net.JoinHostPort(host, "5900"))
 	if err != nil {
 		return false
 	}

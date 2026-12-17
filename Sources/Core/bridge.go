@@ -16,8 +16,8 @@ func MKValid(host, user, pin *C.char) C.int {
 }
 
 //export MKUnlock
-func MKUnlock(host, user, pin, password *C.char) C.int {
-	return C.int(unlock(C.GoString(host), C.GoString(user), C.GoString(pin), C.GoString(password)))
+func MKUnlock(host, user, pin, password *C.char, index C.int) C.int {
+	return C.int(unlock(C.GoString(host), C.GoString(user), C.GoString(pin), C.GoString(password), int(index)))
 }
 
 //export MKAddress
@@ -29,8 +29,8 @@ func MKAddress(host *C.char, mapped C.int) C.int {
 }
 
 //export MKScreenReady
-func MKScreenReady(host *C.char) C.int {
-	if screenReady(C.GoString(host)) {
+func MKScreenReady(host *C.char, index C.int) C.int {
+	if screenReady(C.GoString(host), int(index)) {
 		return 1
 	}
 	return 0
@@ -44,8 +44,8 @@ func MKNewCheck() C.int { return C.int(newProbe()) }
 func MKCancelCheck(id C.int) { cancelProbe(int32(id)) }
 
 //export MKCheck
-func MKCheck(id C.int, host, pin *C.char) C.int {
-	return C.int(runProbe(int32(id), C.GoString(host), C.GoString(pin)))
+func MKCheck(id C.int, host, pin *C.char, index C.int) C.int {
+	return C.int(runProbe(int32(id), C.GoString(host), C.GoString(pin), int(index)))
 }
 
 //export MKReceiverStart
@@ -85,14 +85,19 @@ func MKRequestRestart(managed C.int, marker, host, peer *C.char, seed *C.uchar, 
 }
 
 //export MKTestConnection
-func MKTestConnection(managed C.int, marker, host, peer *C.char, seed *C.uchar, n C.int) C.int {
+func MKTestConnection(managed C.int, marker, host, peer *C.char, seed *C.uchar, n C.int, out *C.uchar, capacity C.int) C.int {
 	ip := C.GoString(host)
 	if seed == nil || n != 32 || !internalAddress(ip, true) {
 		return requestDenied
 	}
 	b := C.GoBytes(unsafe.Pointer(seed), n)
 	defer clear(b)
-	return C.int(sendToReceiver(net.JoinHostPort(ip, receiverPort), C.GoString(peer), b, testActionFor(managed == 1), C.GoString(marker)))
+	if out == nil || capacity != 128 {
+		return requestDenied
+	}
+	reply := unsafe.Slice((*byte)(unsafe.Pointer(out)), 128)
+	clear(reply)
+	return C.int(requestReply(net.JoinHostPort(ip, receiverPort), C.GoString(peer), b, testActionFor(managed == 1), C.GoString(marker), reply))
 }
 
 //export MKTakeConnectionTest
@@ -104,8 +109,8 @@ func MKTakeConnectionTest() C.int {
 }
 
 //export MKBootStage
-func MKBootStage(host, user, pin *C.char) C.int {
-	return C.int(bootStage(C.GoString(host), C.GoString(user), C.GoString(pin)))
+func MKBootStage(host, user, pin *C.char, index C.int) C.int {
+	return C.int(bootStage(C.GoString(host), C.GoString(user), C.GoString(pin), int(index)))
 }
 
 //export MKLocalInterface

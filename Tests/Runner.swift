@@ -12,6 +12,10 @@ import Foundation
     var boots = [BootEvidence]()
     var countEvidence = false
     var restartResult = RestartResult.accepted
+    var localAddresses: [String] = []
+    var wifiAvailable = true
+    var submittedHosts: [String] = []
+    var desktopHosts: [String] = []
     var abortApproval = false
     var restartFailure: AccessFailure?
     var journal: RecoveryJournal?
@@ -47,8 +51,10 @@ import Foundation
                     await self.step("list-" + target.name)
                     return result
                 }
-                precondition(target.endpoint == d.endpoint || target.endpoint == self.resolved)
+                precondition(target.endpoint == d.endpoint || target.endpoint == self.resolved ||
+                    self.localAddresses.contains(target.endpoint))
                 await self.step("verify")
+                precondition(!self.checks.isEmpty, "未预期的复查 \(self.calls.suffix(14))")
                 return self.checks.removeFirst()
             },
             authorize: { _, quick, _, input in
@@ -60,8 +66,9 @@ import Foundation
                 }
                 return input()
             }, invalidate: {},
-            submit: { _, value in
+            submit: { target, value in
                 precondition(value == "fixture")
+                self.submittedHosts.append(target.host)
                 await self.step("send")
                 return self.response
             },
@@ -74,7 +81,14 @@ import Foundation
                 self.calls.append(route.rawValue)
                 return true
             },
-            screen: { _ in
+            screen: { host in
+                precondition(!self.localAddresses.contains(host))
+                self.calls.append("screen")
+                return self.screens.isEmpty ? true : self.screens.removeFirst()
+            },
+            wifiScreen: { host in
+                precondition(self.localAddresses.contains(host) && self.wifiAvailable)
+                self.desktopHosts.append(host)
                 self.calls.append("screen")
                 return self.screens.isEmpty ? true : self.screens.removeFirst()
             },
@@ -100,8 +114,9 @@ import Foundation
             testConnection: { _, key, marker in
                 precondition(marker.count == 32 && key.count == 32)
                 await self.step("test")
-                return self.restartResult
+                return (self.restartResult, self.localAddresses)
             },
+            onWiFi: { self.wifiAvailable && self.localAddresses.contains($0) },
             restart: { d, key, marker in
                 precondition(marker.count == 32)
                 precondition(key.count == 32)
@@ -133,7 +148,7 @@ import Foundation
     static func main() async {
         let handle = MKNewCheck()
         MKCancelCheck(handle)
-        precondition(MKCheck(handle, mac.host, pin) == Verification.cancelled.rawValue)
+        precondition(MKCheck(handle, mac.host, pin, 0) == Verification.cancelled.rawValue)
         precondition(mac.valid && MKAddress("8.8.8.8", 0) == 0)
         try! pairingInvites()
         migration()
@@ -143,6 +158,7 @@ import Foundation
         await connectionTestFlow()
         await onSiteRehearsal()
         await lateRehearsalRecovery()
+        await wifiRecoveryTests()
         restartCountdown()
         await restartFeedbackTests()
         await recoveryTests()
@@ -1346,5 +1362,232 @@ extension Runner {
         }
         print("PASS 断网、接收端启动标识缺失、撤权、共享不可用，均在身份验证前明确告知未发送")
         print("PASS 生物识别、钥匙串与配对异常分别提示，均明确未发送")
+    }
+}
+
+extension Runner {
+    static func wifiRecoveryTests() async {
+        let lan = "192.168.1.37"
+        let origin = Data(repeating: 5, count: 32)
+        let boot = Data(repeating: 8, count: 32)
+        var d = mac
+        d.route = .tail
+        d.host = "100.72.1.10"
+        d.watch = true
+        d.saved = false
+        d.mode = .managed
+        d.receiverKey = Data(repeating: 4, count: 32).base64EncodedString()
+        d.controllerKey = Data(repeating: 7, count: 32).base64EncodedString()
+
+        for issue in ["legacy", "wrong", "cellular", "tunnel", "ok"] {
+            let s = Sim()
+            s.localAddresses = issue == "legacy" ? [] : (issue == "tunnel" ? [d.host] : [lan])
+            s.wifiAvailable = issue != "cellular"
+            s.checks = [.verified, .verified, issue == "wrong" ? .mismatch : .verified]
+            let f = s.flow(d)
+            f.refreshPresence(automatic: true)
+            await until { !f.busy }
+            f.testConnection(expected: d)
+            await until { !f.busy }
+            let updated = f.library.current!
+            precondition(updated.host == d.host && updated.controllerKey == d.controllerKey)
+            precondition((updated.wifiRecovery?.host == lan) == (issue == "ok"), issue)
+            precondition(!updated.readyForRestart && !updated.wifiReady && !s.calls.contains("restart"))
+            if issue == "ok" { d = updated }
+        }
+        print("PASS 仅采纳通过局域网和主机核验的测试回执，兼容旧版，不改变 Tailscale 配对")
+
+        let sim = Sim()
+        sim.localAddresses = [lan]
+        sim.journal = RecoveryJournal()
+        sim.checks = [.verified, .verified, .verified, .verified, .unavailable, .verified]
+        sim.boots = [.system, .locked]
+        let f = sim.flow(d)
+        f.refreshPresence(automatic: true)
+        await until { !f.busy }
+        precondition(f.canStartRehearsal && !f.canRestart)
+        f.requestRehearsal(confirmedOnSite: d)
+        f.requestRehearsal(confirmedOnSite: d)
+        await until { !f.busy }
+        precondition(f.pending?.isWiFi == true && f.pending?.acknowledged == true && f.canUnlock)
+        precondition(sim.calls.filter { $0 == "restart" }.count == 1 && !sim.calls.contains("auth"))
+        sim.checks = [.verified, .verified, .verified]
+        sim.boots = [.locked, .locked, .unknown]
+        sim.markers = [Data()]
+        f.begin(quick: false, save: true) { "fixture" }
+        f.begin(quick: false, save: true) { "fixture" }
+        await until { !f.busy }
+        let current = f.library.current!
+        precondition(current.saved && current.host == d.host && sim.submittedHosts == [lan])
+        precondition(f.pending?.action == .restart && f.pending?.origin == origin && f.pending?.isRehearsal == true)
+        precondition(f.pending?.receipt == Outcome.unlocked.rawValue && f.pending?.unlockRequestedAt != nil)
+        precondition(f.mayOpen(current) && f.desktopEndpoint == lan && !f.canUnlock && !f.mayRegister(current))
+        sim.checks = [.verified]
+        sim.markers = [boot]
+        let reopened = sim.flow(current)
+        reopened.reconcile()
+        await until { !reopened.busy }
+        precondition(reopened.mayRegister(current) && !reopened.canRestart)
+        reopened.registerDrill(current)
+        let passed = reopened.library.current!
+        precondition(passed.wifiReady && !passed.rehearsed && !passed.readyForRestart && reopened.canRestart)
+        precondition(reopened.pending == nil && sim.desktopHosts.allSatisfy { $0 == lan })
+        sim.wifiAvailable = false
+        reopened.requestRestart(expected: passed)
+        precondition(!reopened.canRestart && !reopened.busy && sim.calls.filter { $0 == "restart" }.count == 1)
+        print("PASS 手机演练、锁盘、单次手动解锁和可选保存、Jump 登录、冷启动核实，确认后仅开放 Wi-Fi")
+
+        let locked = RecoveryRecord(action: .restart, started: Date(), route: .tail, acknowledged: true,
+            origin: origin, interrupted: Date(), rehearsal: true, wifiHost: lan)
+        for issue in ["uncertain", "mismatch", "unknown", "changed", "refused", "background", "cellular", "cancel"] {
+            let s = Sim()
+            s.localAddresses = [lan]
+            s.journal = RecoveryJournal()
+            precondition(s.journal!.put(passed.id, locked))
+            s.checks = [.verified, issue == "mismatch" ? .mismatch : .verified, .verified, .verified]
+            s.boots = [.locked, issue == "unknown" ? .unknown : .locked, issue == "changed" ? .unknown : .locked, .locked]
+            s.response = issue == "refused" ? .refused : .uncertain
+            if issue == "cancel" { s.authError = .cancelled }
+            let state = s.flow(passed)
+            state.reconcile()
+            await until { !state.busy }
+            if issue == "background" || issue == "cellular" { s.suspendAt = "auth" }
+            state.begin(quick: true)
+            if !s.suspendAt.isEmpty {
+                await until { s.pending != nil }
+                if issue == "background" { state.leftApp() } else { s.wifiAvailable = false }
+                s.resume()
+            }
+            await until { !state.busy }
+            precondition(s.submittedHosts == (["uncertain", "refused"].contains(issue) ? [lan] : []))
+            precondition(!s.calls.contains("restart") && !state.mayRegister(passed))
+            if issue == "uncertain" {
+                precondition(state.pending?.unlockRequestedAt != nil && !state.canUnlock)
+                let again = s.flow(passed)
+                s.checks = [.verified]
+                s.boots = [.locked]
+                again.reconcile()
+                await until { !again.busy }
+                again.begin(quick: true)
+                precondition(!again.busy && s.submittedHosts == [lan] && !again.canUnlock)
+            }
+            if issue == "refused" { precondition(state.manualOnly && state.pending?.unlockRequestedAt == nil) }
+        }
+        print("PASS Face ID 取消、换网、指纹异常、未知阶段及后台不提交，拒绝转手动，结果不明重开不重发")
+
+        for issue in ["network", "sharing", "revoked", "same", "daily"] {
+            let s = Sim()
+            s.localAddresses = [lan]
+            s.journal = RecoveryJournal()
+            s.checks = [.verified, .verified, .verified, .verified, .verified, .verified, .verified]
+            s.screens = [true, issue != "sharing"]
+            s.boots = [.system, .locked, .locked, .locked, .unknown]
+            s.markers = [origin, origin, issue == "same" ? origin : boot]
+            s.grants = [.allowed, issue == "revoked" ? .denied : .allowed]
+            let daily = s.flow(passed)
+            await s.confirmOnline(daily)
+            if issue == "network" { s.suspendAt = "approveRestart" }
+            daily.requestRestart(expected: passed)
+            daily.requestRestart(expected: passed)
+            if issue == "network" {
+                await until { s.pending != nil }
+                s.wifiAvailable = false
+                s.resume()
+            }
+            await until { !daily.busy }
+            if ["network", "sharing", "revoked"].contains(issue) {
+                precondition(!s.calls.contains("restart") && daily.pending == nil && daily.restartError != nil, issue)
+                if issue == "revoked" { precondition(daily.library.current?.wifiRecovery == nil) }
+                continue
+            }
+            precondition(daily.canUnlock && daily.pending?.isRehearsal == false && daily.pending?.isWiFi == true)
+            daily.begin(quick: true)
+            await until { !daily.busy }
+            let updated = daily.library.current!
+            precondition(s.calls.filter { $0 == "restart" }.count == 1 && s.submittedHosts == [lan])
+            precondition(daily.mayRegister(updated) == (issue == "daily"))
+            if issue == "daily" {
+                daily.registerDrill(updated)
+                precondition(daily.pending == nil && daily.library.current?.wifiReady == true && !updated.readyForRestart)
+            }
+        }
+        print("PASS 日常 Wi-Fi 重启与快捷解锁只发一次，确认期间换网、屏幕共享关闭和撤权均阻断，原启动不能登记")
+
+        for issue in ["assisted", "uncertain", "interrupted", "revoked", "unacknowledged", "expired", "changed"] {
+            let s = Sim()
+            s.localAddresses = [lan]
+            s.journal = RecoveryJournal()
+            var ticket = locked
+            ticket.rehearsal = issue == "assisted" ? nil : true
+            ticket.acknowledged = issue != "unacknowledged"
+            ticket.unlockRequestedAt = Date()
+            ticket.receipt = issue == "interrupted" ? nil : (issue == "uncertain" ? Outcome.uncertain : .unlocked).rawValue
+            ticket.returned = Date().addingTimeInterval(issue == "expired" ? -1201 : -1)
+            precondition(s.journal!.put(d.id, ticket))
+            s.markers = [boot]
+            s.grants = [issue == "revoked" ? .denied : .allowed]
+            let state = s.flow(issue == "assisted" ? passed : d)
+            state.reconcile()
+            await until { !state.busy }
+            if issue == "assisted" {
+                precondition(state.canReportLocalUnlock)
+                state.reportLocalUnlock()
+                await until { !state.busy }
+                precondition(state.pending == nil && state.library.current?.lastAssistedRestart != nil)
+            } else if issue == "changed" {
+                precondition(state.mayRegister(d))
+                s.wifiAvailable = false
+                state.registerDrill(d)
+                precondition(state.pending != nil)
+            }
+            let updated = state.library.current!
+            precondition(!state.mayRegister(updated) && !updated.wifiReady && !updated.readyForRestart, issue)
+            precondition(!s.calls.contains("restart") && s.submittedHosts.isEmpty)
+        }
+        print("PASS 现场协助、回执丢失、解锁时中断、过期、撤权和确认时离开 Wi-Fi 均不能登记")
+
+        for issue in ["cellular", "same", "new", "wrong"] {
+            let s = Sim()
+            let address = issue == "new" ? "192.168.1.38" : lan
+            s.localAddresses = [address]
+            s.wifiAvailable = issue != "cellular"
+            s.checks = [.verified, .verified, issue == "wrong" ? .mismatch : .verified]
+            let state = s.flow(passed)
+            state.refreshPresence(automatic: true)
+            await until { !state.busy }
+            state.testConnection(expected: passed)
+            await until { !state.busy }
+            let updated = state.library.current!
+            precondition(updated.wifiReady == (issue == "cellular" || issue == "same"))
+            precondition(updated.wifiRecovery?.host == (issue == "wrong" ? nil : address))
+            precondition(updated.host == passed.host && !updated.readyForRestart && !s.calls.contains("restart"))
+            if issue == "cellular" { precondition(!state.wifiReachable(updated)) }
+            var replacement = updated
+            replacement.controllerKey = Data(repeating: 12, count: 32).base64EncodedString()
+            precondition(state.replace(LibraryState(devices: [replacement], selected: replacement.id)))
+            precondition(state.library.current?.wifiRecovery == nil)
+        }
+        print("PASS 蜂窝复测保留原 Wi-Fi 记录但不可用，换址、错误主机和控制密钥更换不继承通过结果")
+
+        let notSaved = Sim()
+        notSaved.localAddresses = [lan]
+        notSaved.journal = RecoveryJournal()
+        precondition(notSaved.journal!.put(d.id, locked))
+        notSaved.saveOK = false
+        notSaved.checks = [.verified, .verified, .verified, .verified]
+        notSaved.boots = [.locked, .locked, .locked, .unknown]
+        notSaved.markers = [Data()]
+        let state = notSaved.flow(d)
+        state.reconcile()
+        await until { !state.busy }
+        state.begin(quick: false, save: true) { "fixture" }
+        await until { !state.busy }
+        precondition(!state.library.current!.saved && state.pending?.saveFailed == true)
+        precondition(state.mayOpen(d) && d.localTarget(lan)?.desktopURL(isPhone: true)?.absoluteString
+            == "jump://?host=" + lan + "&protocol=vnc&port=5900")
+        let data = try! JSONEncoder().encode(state.pending)
+        precondition(!String(decoding: data, as: UTF8.self).contains("fixture"))
+        precondition((try! JSONDecoder().decode(RecoveryRecord.self, from: data)) == state.pending)
+        print("PASS 保存失败仍可继续登录桌面，Jump 地址和恢复记录均不携带密码")
     }
 }

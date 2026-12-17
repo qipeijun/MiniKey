@@ -41,24 +41,30 @@ func valid(host, user, pin string) bool {
 	return err == nil && len(b) == 32 && len(pin) == 50
 }
 
-func unlock(host, user, pin, pw string) int {
+func unlock(host, user, pin, pw string, index int) int {
 	if !valid(host, user, pin) || pw == "" || len(pw) > 1024 {
 		return Invalid
 	}
 	addr := net.JoinHostPort(host, "22")
-	conn, err := net.DialTimeout("tcp4", addr, 7*time.Second)
+	d := dialerFor(index)
+	d.Timeout = 7 * time.Second
+	conn, err := d.Dial("tcp4", addr)
 	if err != nil {
 		return Offline
 	}
-	return authenticate(conn, addr, user, pin, pw)
+	return authenticate(conn, addr, user, pin, pw, index != 0)
 }
 
 type attempt struct {
 	verified, sent, wrong, unexpected, accepted, repeated bool
+	requireLocked, locked                                 bool
 }
 
 func (a *attempt) notice(s string) {
 	if !a.sent {
+		if a.requireLocked && fileVaultNotice(s) {
+			a.locked = true
+		}
 		return
 	}
 	switch strings.Join(strings.Fields(s), " ") {
@@ -76,19 +82,22 @@ func (a *attempt) reply(name, instruction string, q []string, echo []bool, pw st
 		a.repeated = true
 		return nil, errors.New("no second attempt")
 	}
-	if !a.verified || len(q) != 1 || len(echo) != 1 || echo[0] || strings.TrimSpace(q[0]) != "Password:" {
+	// 上次状态检查后可能已在现场解锁。必须在本次会话中再次看到完整的锁盘提示。
+	a.notice(name)
+	a.notice(instruction)
+	if !a.verified || (a.requireLocked && !a.locked) || len(q) != 1 || len(echo) != 1 || echo[0] || strings.TrimSpace(q[0]) != "Password:" {
 		a.unexpected = true
 		return nil, errors.New("unexpected challenge")
 	}
 	a.sent = true
 	return []string{pw}, nil
 }
-func authenticate(c net.Conn, addr, user, pin, pw string) int {
+func authenticate(c net.Conn, addr, user, pin, pw string, requireLocked bool) int {
 	defer c.Close()
 	if c.SetDeadline(time.Now().Add(14*time.Second)) != nil {
 		return Offline
 	}
-	a := attempt{}
+	a := attempt{requireLocked: requireLocked}
 	cfg := &ssh.ClientConfig{
 		User: user, HostKeyAlgorithms: []string{ssh.KeyAlgoED25519},
 		HostKeyCallback: func(_ string, _ net.Addr, k ssh.PublicKey) error {

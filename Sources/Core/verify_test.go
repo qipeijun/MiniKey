@@ -55,10 +55,10 @@ func TestNoUserAuthDuringCheck(t *testing.T) {
 func TestStopCheck(t *testing.T) {
 	id := newProbe()
 	cancelProbe(id)
-	if runProbe(id, "", "") != targetCancelled || runProbe(id, "", "") != targetCancelled {
+	if runProbe(id, "", "", 0) != targetCancelled || runProbe(id, "", "", 0) != targetCancelled {
 		t.Fatal("cancel")
 	}
-	if runProbe(newProbe(), "8.8.8.8", "invalid") != targetInvalid {
+	if runProbe(newProbe(), "8.8.8.8", "invalid", 0) != targetInvalid {
 		t.Fatal("guard")
 	}
 	for _, timeout := range []bool{true, false} {
