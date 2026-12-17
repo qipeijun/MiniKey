@@ -23,6 +23,7 @@ private extension Device {
     @State private var paired = false
     @State private var submitting = false
     @State private var startAfterScan = false
+    @State private var waitingForForeground = false
     @State private var pairingNote = ""
     @State private var pairingJob: Task<Void, Never>?
     @State private var conflict = false
@@ -95,6 +96,7 @@ private extension Device {
             }
             .onDisappear { stopPairing() }
             .onChange(of: phase) { _, state in
+                if state == .active && waitingForForeground { connectAfterScan() }
                 if state == .background && submitting {
                     stopPairing()
                     pairingNote = "已暂停，返回后可重新核验授权。"
@@ -142,8 +144,7 @@ private extension Device {
                             if draft.pin.isEmpty && draft.user.isEmpty {
                                 beginPairing(value)
                             } else if draft.receiverKey == value.receiver || draft.receiverKey == nil,
-                                draft.user == value.user, draft.pin == value.fingerprint,
-                                draft.recovery == value.mode {
+                                draft.user == value.user, draft.pin == value.fingerprint {
                                 beginPairing(value)
                                 badReceiverQR = false
                             } else {
@@ -199,7 +200,9 @@ private extension Device {
 
     // 等扫码页关闭再触发系统授权，避免相机与生物识别同时占用前台。
     private func connectAfterScan() {
-        guard startAfterScan, let invite, phase == .active else { return }
+        guard startAfterScan, let invite else { return }
+        waitingForForeground = phase != .active
+        guard !waitingForForeground else { return }
         startAfterScan = false
         submitPairing(invite)
     }
@@ -213,6 +216,7 @@ private extension Device {
     }
 
     private func stopPairing() {
+        waitingForForeground = false
         pairingJob?.cancel()
         pairingJob = nil
         showingCode = false
@@ -225,7 +229,7 @@ private extension Device {
         failed = false
         let scanned = draft.trimmed
         submitting = true
-        pairingNote = "正在核对 Mac 身份"
+        pairingNote = "正在通过 " + value.connectionTitle + " 核对 Mac 身份"
         pairingJob = Task {
             defer {
                 if !Task.isCancelled {
@@ -236,19 +240,15 @@ private extension Device {
             let verified = await TargetVerifier().verify(scanned)
             guard !Task.isCancelled else { return }
             guard verified == .verified else {
-                pairingNote = verified == .mismatch ? "SSH 指纹不符，已停止配对。"
-                    : "无法验证 Mac，请检查远程登录、所选网络和本地网络权限。"
+                pairingNote = value.failureMessage(verified)
                 return
             }
             guard phase != .background, draft.trimmed == scanned else { return }
-            if publicKey.isEmpty {
-                if let cached = scanned.controllerKey, ReceiverTrust.validKey(cached) {
-                    publicKey = cached
-                } else {
-                    generateControllerKey()
-                }
-            }
+            // 重新扫码时用钥匙串中的密钥证明本机身份，避免沿用只剩公钥的旧授权。
+            if publicKey.isEmpty { generateControllerKey() }
+            guard !Task.isCancelled, phase != .background else { return }
             guard !publicKey.isEmpty else { pairingNote = ""; return }
+            pairingNote = "Mac 身份已核对，正在申请配对"
             let target = draft.trimmed
             if !devices.contains(where: { $0.id == target.id }) {
                 UserDefaults.standard.set(target.id.uuidString, forKey: target.pendingPairingReference)
@@ -279,7 +279,7 @@ private extension Device {
                     pairingNote = "两边的配对码一致时，在 Mac 上点「允许这台手机」。"
                 case .unknown:
                     if !waiting {
-                        pairingNote = "未收到回执，请检查 Mac 是否已升级、正在接收且配对码有效。"
+                        pairingNote = "已连到 Mac，但归航没有回执。请在 Mac「接收重启」确认接收已开启，刷新配对码再扫码。"
                         return
                     }
                     pairingNote = "正在等待 Mac 恢复接收"
@@ -301,10 +301,10 @@ private extension Device {
                     Text(paired ? "配对完成" : (showingCode ? "请在 Mac 上允许" :
                         (submitting ? "正在连接" : (failed ? "保存失败" : "连接这台 Mac"))))
                         .font(.title2.bold())
-                    Text(value.name).foregroundStyle(.secondary)
+                    Text(value.name + " · " + value.connectionTitle).foregroundStyle(.secondary)
                 }
                 if paired {
-                    Text("这台 iPhone 已获授权。每次重启仍需你单独确认。")
+                    Text("已收到 Mac 的配对确认。返回设备页，点「测试连接 · 不重启」检查双向通信。")
                     PrimaryActionButton(title: "完成", systemImage: "checkmark") { dismiss() }
                 } else if submitting {
                     if showingCode, let token = value.token {
@@ -317,7 +317,7 @@ private extension Device {
                 } else if value.fingerprint == nil {
                     Text("请在 Mac 上开启远程登录，再重新扫码。")
                 } else if pairingError {
-                    Text("请检查本机的生物识别设置，再试一次。")
+                    Text("Mac 身份已核对，但无法准备手机配对密钥。请检查生物识别与钥匙串权限。")
                 } else if !pairingNote.isEmpty && !failed {
                     Text(pairingNote)
                 }
@@ -329,16 +329,6 @@ private extension Device {
         }
         if !paired && !submitting {
             Section {
-                if value.route == .relay {
-                    TextField("节点小宝映射 IP", text: $draft.relay)
-                        .disabled(submitting)
-                        .onChange(of: draft.relay) { _, _ in confirmedOnMac = false }
-                    Text("填写节点小宝「自定义组网」中指向这台 Mac 的映射 IP。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    if !draft.relay.isEmpty && MKAddress(draft.trimmed.relay, 1) != 1 {
-                        Text("映射地址无效，请核对私网 IPv4。").foregroundStyle(.orange)
-                    }
-                }
                 if value.fingerprint != nil && !confirmedOnMac {
                     PrimaryActionButton(title: pairingNote.isEmpty ? "连接 Mac" : "重新连接",
                         systemImage: "arrow.right.circle", disabled: !draft.trimmed.valid) {
@@ -346,7 +336,7 @@ private extension Device {
                     }
                 }
                 DisclosureGroup("连接详情") {
-                    LabeledContent("连接方式", value: value.route.title)
+                    LabeledContent("连接方式", value: value.connectionTitle)
                     if let name = value.magicDNS { LabeledContent("自动换址", value: name) }
                     LabeledContent("恢复方式", value: value.mode.title)
                     Text(value.mode.guidance).font(.caption)
@@ -456,16 +446,13 @@ private extension Device {
 
     private var basicIdentitySection: some View {
         let trimmed = draft.trimmed
-        let hostAllowsMapped: Int32 =
-            (RoutePlanner.select(trimmed) == .netbird
-                || (trimmed.recovery == .managed && RoutePlanner.select(trimmed) == .tail)) ? 1 : 0
-        let hostInvalid = !trimmed.host.isEmpty && MKAddress(trimmed.host, hostAllowsMapped) != 1
+        let hostInvalid = !trimmed.host.isEmpty && !RoutePlanner.select(trimmed).accepts(trimmed.host)
         let pinInvalid = !trimmed.pin.isEmpty && !trimmed.pin.hasPrefix("SHA256:")
 
         return Section {
             TextField("名称，如家里的 Mac mini", text: $draft.name)
             TextField(
-                draft.route == .netbird ? "目标 Mac 的 NetBird IPv4" : "目标内网 IPv4，如 192.168.1.20",
+                draft.route == .tail ? "Mac 的 Tailscale 地址或子网地址" : "目标内网 IPv4，如 192.168.1.20",
                 text: $draft.host
             )
             .font(.system(.body, design: .monospaced))
@@ -531,11 +518,9 @@ private extension Device {
     // MARK: - 3. 连接路径与启动检查
 
     private var routeSection: some View {
-        let trimmed = draft.trimmed
-        let relayInvalid = draft.route == .relay && !trimmed.relay.isEmpty && MKAddress(trimmed.relay, 1) != 1
-
         return Section {
             Picker("连接方式", selection: $draft.route) {
+                if draft.route == .retired { Text("请重新选择").tag(Route.retired) }
                 ForEach(Route.allCases) { r in Text(r.title).tag(r) }
             }
             .onChange(of: draft.route) { _, _ in draft.automaticRoute = false }
@@ -548,40 +533,6 @@ private extension Device {
             .font(.caption)
             .foregroundStyle(.secondary)
 
-            if draft.route == .netbird {
-                Link(
-                    "安装 NetBird 系统服务（目标 Mac）",
-                    destination: URL(string: "https://docs.netbird.io/get-started/install/macos")!)
-                Link(
-                    "登录前联网 · Connect on Startup",
-                    destination: URL(string: "https://docs.netbird.io/client/connect-on-startup")!)
-            }
-
-            if draft.route == .relay {
-                TextField("节点小宝映射 IP", text: $draft.relay)
-                    .font(.system(.body, design: .monospaced))
-                if relayInvalid {
-                    Text("请填写有效的节点小宝映射 IPv4 地址。")
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
-                Toggle(
-                    "准备网络时打开节点小宝",
-                    isOn: Binding(
-                        get: { draft.openRelayShortcut == true },
-                        set: { draft.openRelayShortcut = $0 }))
-                if draft.openRelayShortcut == true {
-                    Toggle(
-                        "目标不可达时自动打开一次",
-                        isOn: Binding(
-                            get: { draft.promptRelayOnFailure == true },
-                            set: { draft.promptRelayOnFailure = $0 }))
-                }
-                Text("需先在快捷指令中创建 MiniKey Relay（动作：打开节点小宝）。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
             if draft.route == .tail {
                 Toggle(
                     "连接失败时运行 MiniKey Connect",
@@ -593,7 +544,7 @@ private extension Device {
                     .foregroundStyle(.secondary)
             }
 
-            if let last = draft.lastVerifiedRoute {
+            if let last = draft.lastVerifiedRoute, last != .retired {
                 Toggle(
                     "沿用上次核验的线路（\(last.title)）",
                     isOn: Binding(
@@ -617,6 +568,10 @@ private extension Device {
                 ForEach(RecoveryMode.allCases, id: \.self) { m in Text(m.title).tag(m) }
             }
 
+            if draft.recovery == .gateway && Route.isDirectIP(draft.trimmed.host) {
+                Text("直连时请选择「仅检查与解锁」。如已在 Mac 完成单机恢复设置，请重新扫码。")
+                    .foregroundStyle(.orange)
+            }
             Text(draft.recovery.guidance)
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -632,13 +587,6 @@ private extension Device {
                         "了解 Password Utility 的支持条件",
                         destination: URL(
                             string: "https://twocanoes.com/knowledge-base/password-utility-admin-guide/")!)
-                } else {
-                    Link(
-                        "节点小宝 · 自定义组网说明",
-                        destination: URL(
-                            string:
-                                "https://iepose.com/helpcenter_v3/docs/7.2-%E8%87%AA%E5%AE%9A%E4%B9%89%E7%BB%84%E7%BD%91.html"
-                        )!)
                 }
 
                 // 步骤 A：导出控制端公钥

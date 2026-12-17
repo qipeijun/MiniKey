@@ -84,6 +84,25 @@ func MKRequestRestart(managed C.int, marker, host, peer *C.char, seed *C.uchar, 
 	return C.int(contactReceiver(C.GoString(host), C.GoString(peer), b, managed == 1, C.GoString(marker)))
 }
 
+//export MKTestConnection
+func MKTestConnection(managed C.int, marker, host, peer *C.char, seed *C.uchar, n C.int) C.int {
+	ip := C.GoString(host)
+	if seed == nil || n != 32 || !internalAddress(ip, true) {
+		return requestDenied
+	}
+	b := C.GoBytes(unsafe.Pointer(seed), n)
+	defer clear(b)
+	return C.int(sendToReceiver(net.JoinHostPort(ip, receiverPort), C.GoString(peer), b, testActionFor(managed == 1), C.GoString(marker)))
+}
+
+//export MKTakeConnectionTest
+func MKTakeConnectionTest() C.int {
+	if takeConnectionTest() {
+		return 1
+	}
+	return 0
+}
+
 //export MKBootStage
 func MKBootStage(host, user, pin *C.char) C.int {
 	return C.int(bootStage(C.GoString(host), C.GoString(user), C.GoString(pin)))

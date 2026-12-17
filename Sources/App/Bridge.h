@@ -12,6 +12,9 @@ int MKReceiverState(int stop);
 int MKStopForUpdate(void);
 int MKReceiverCheck(const char *host,const char *peer);
 int MKRequestRestart(int managed, const char *marker, const char *host,const char *peer,const unsigned char *seed,int n);
+// 验证配对身份和本次启动标识，仅回执，不进入重启队列。
+int MKTestConnection(int managed, const char *marker, const char *host, const char *peer, const unsigned char *seed, int n);
+int MKTakeConnectionTest(void);
 int MKBootStage(const char *host, const char *user, const char *pin);
 int MKLocalInterface(const char *host);
 int MKReceiverMarker(int managed, const char *host, const char *peer, unsigned char *out, int n);

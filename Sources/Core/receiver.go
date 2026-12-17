@@ -30,6 +30,11 @@ func actionFor(managed bool) string {
 	return restartAction
 }
 
+// 测试和重启使用不同的请求名。旧接收端不识别测试请求时会明确拒绝。
+func testActionFor(managed bool) string {
+	return "test-" + bootUser(managed) + "@minikey.local"
+}
+
 const principal = "minikey-controller"
 const (
 	receiverOffline  = 0
@@ -56,6 +61,13 @@ type receiver struct {
 	marker                  string
 	invitation              invitation
 	temporary               bool
+	testReceived            bool
+}
+
+// 未部署单机恢复时，Tailscale 直连仅允许配对和只读检查，旧控制端也不能触发重启。
+func allowsRestart(addr net.Addr, managed bool) bool {
+	ip, ok := addr.(*net.TCPAddr)
+	return ok && (managed || ip.IP.IsLoopback() || internalAddress(ip.IP.String(), false))
 }
 
 func listenOnce(l net.Listener, signer ssh.Signer, peers []ssh.PublicKey, managed bool, marker string) *receiver {
@@ -128,15 +140,20 @@ func (r *receiver) handle(c net.Conn) {
 			return
 		}
 		r.mu.Lock()
-		allowed := !r.closed && !r.queued && req.Type == actionFor(r.managed) && req.WantReply &&
+		valid := !r.closed && !r.queued && req.WantReply &&
 			len(r.marker) == 44 && string(req.Payload) == r.marker
-		if allowed {
+		test := valid && req.Type == testActionFor(r.managed)
+		restart := valid && req.Type == actionFor(r.managed) && allowsRestart(r.listener.Addr(), r.managed)
+		if test {
+			r.testReceived = true
+		}
+		if restart {
 			r.queued = true
 			r.expires = time.Now().Add(30 * time.Second)
 			_ = r.listener.Close()
 		}
 		r.mu.Unlock()
-		_ = req.Reply(allowed, nil)
+		_ = req.Reply(test || restart, nil)
 	}
 }
 func (r *receiver) state() int {
@@ -229,6 +246,21 @@ func stopForUpdate() bool {
 	return true
 }
 
+// 测试回执单独读取，不能触发原有的倒计时状态。
+func takeConnectionTest() bool {
+	localReceiver.Lock()
+	defer localReceiver.Unlock()
+	r := localReceiver.current
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	received := r.testReceived
+	r.testReceived = false
+	return received
+}
+
 func receiverState(stop bool) int {
 	localReceiver.Lock()
 	defer localReceiver.Unlock()
@@ -250,6 +282,10 @@ func contactReceiver(host, server string, seed []byte, managed bool, marker stri
 	return contactAddress(net.JoinHostPort(host, receiverPort), server, seed, managed, marker)
 }
 func contactAddress(addr, server string, seed []byte, managed bool, marker string) int {
+	return sendToReceiver(addr, server, seed, actionFor(managed), marker)
+}
+
+func sendToReceiver(addr, server string, seed []byte, action, marker string) int {
 	key, err := pairedKey(server)
 	if err != nil {
 		return receiverWrong
@@ -297,7 +333,7 @@ func contactAddress(addr, server string, seed []byte, managed bool, marker strin
 	if seed == nil {
 		return requestDenied
 	}
-	ok, _, err := conn.SendRequest(actionFor(managed), true, []byte(marker))
+	ok, _, err := conn.SendRequest(action, true, []byte(marker))
 	if err != nil {
 		return requestUncertain
 	}

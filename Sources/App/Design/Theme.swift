@@ -547,15 +547,6 @@ func shortKeyPreview(_ key: String) -> String {
 
 #if os(macOS)
     /// 扫描本机可用私网/组网 IPv4 地址，供接收端配置一键点选（仍保留手动输入）。
-    struct LocalInterfaceAddress: Identifiable, Hashable {
-        let iface: String
-        let ip: String
-        let network: String?
-        var isLAN: Bool { iface.hasPrefix("en") }
-        var title: String { network ?? (isLAN ? "局域网" : "其他网络 · 请核对来源") }
-        var id: String { "\(iface)-\(ip)" }
-    }
-
     enum LocalNetworkInterfaces {
         // 按系统服务与当前接口的对应关系标注网络，不凭 100.x 或 utun 编号猜测 VPN。
         private static func serviceNames() -> [String: String] {

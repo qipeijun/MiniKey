@@ -57,6 +57,16 @@ func TestPairingInvitation(t *testing.T) {
 		pairingAt(addr, peer, key, "", true) != 1 || r.state() != 1 {
 		t.Fatal("existing trust")
 	}
+	// 复用现场申请并确认的同一对测试身份。测试指令不能关闭监听或占用重启队列。
+	if sendToReceiver(addr, peer, seed, testActionFor(true), other) != receiverReady ||
+		!takeConnectionTest() || takeConnectionTest() || r.state() != 1 {
+		t.Fatal("测试应只返回一次回执，且不排队重启")
+	}
+	if sendToReceiver(addr, peer, seed, testActionFor(false), other) == receiverReady ||
+		sendToReceiver(addr, peer, seed, testActionFor(true), token) == receiverReady ||
+		takeConnectionTest() || r.state() != 1 {
+		t.Fatal("模式或启动标识不符时不得回执")
+	}
 	if contactAddress(addr, peer, seed, true, other) != receiverReady || setInvitation(token) || stopForUpdate() {
 		t.Fatal("queued restart must win")
 	}

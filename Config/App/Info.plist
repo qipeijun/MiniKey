@@ -14,10 +14,10 @@
 		</dict>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>仅在你选择扫码导入设备资料时使用相机。</string>
+	<string>仅在你选择扫码配对或导入设备资料时使用相机。</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>在你配对时检查自动化权限，并在收到可信设备的请求后通过系统事件请求正常重启。</string>
 	<key>NSFaceIDUsageDescription</key>
-	<string>用于单独确认重启请求或读取本机的快捷解锁记录。</string>
+	<string>测试连接和远程重启前验证你的身份，并保护本机快捷解锁记录。</string>
 </dict>
 </plist>

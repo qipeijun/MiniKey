@@ -10,8 +10,11 @@
     // control protocol nor transferred profiles can add a path or a login item.
     @MainActor enum DesktopApps {
         enum Slot: String, CaseIterable {
-            case network, desktop
-            var name: String { self == .network ? "节点小宝或组网工具" : "UU 或远程桌面" }
+            /// 只允许自动打开本机的 Tailscale 客户端。
+            case network
+            /// 用户选定的远程桌面客户端。
+            case desktop
+            var name: String { self == .network ? "Tailscale" : "UU 或远程桌面" }
             var symbol: String { self == .network ? "network" : "display" }
             var preference: String { "login.app." + rawValue }
         }
@@ -56,7 +59,9 @@
         }
         static func choice(_ slot: Slot) -> Choice? {
             guard let raw = defaults.data(forKey: slot.preference) else { return nil }
-            return try? JSONDecoder().decode(Choice.self, from: raw)
+            guard let choice = try? JSONDecoder().decode(Choice.self, from: raw),
+                slot != .network || choice.path == "/Applications/Tailscale.app" else { return nil }
+            return choice
         }
         static func choose(_ slot: Slot) -> String {
             let panel = NSOpenPanel()
@@ -65,6 +70,9 @@
             panel.allowsMultipleSelection = false
             panel.prompt = "选作" + slot.name
             guard panel.runModal() == .OK, let url = panel.url else { return "已取消选择。" }
+            if slot == .network && url.resolvingSymlinksInPath().path != "/Applications/Tailscale.app" {
+                return "请选择「应用程序」中的 Tailscale。"
+            }
             guard let app = validate(url), let data = try? JSONEncoder().encode(app) else {
                 return "请选择「应用程序」目录中签名有效的第三方应用。"
             }
@@ -151,7 +159,7 @@
                     )
                 }
 
-                Text("重新启动并进入桌面后，自动恢复归航接收，并按需启动一次组网与远程桌面工具。")
+                Text("重新启动并进入桌面后，自动恢复归航接收，并按需启动 Tailscale 和远程桌面工具。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -269,8 +277,8 @@
                 stepBox(number: "2", title: "启用登录前组网并核验本机屏幕共享") {
                     HStack(spacing: 8) {
                         installed(
-                            ["NetBird", "Netbird"], title: "NetBird",
-                            page: "https://docs.netbird.io/get-started/install/macos")
+                            ["Tailscale"], title: "Tailscale",
+                            page: "https://tailscale.com/download/mac")
                         Button {
                             runCheck()
                         } label: {

@@ -198,3 +198,11 @@ func TestStopForUpdate(t *testing.T) {
 		t.Fatal("无待处理请求时应停止接收")
 	}
 }
+
+func TestDirectRestartGuard(t *testing.T) {
+	direct := &net.TCPAddr{IP: net.ParseIP("100.70.1.2")}
+	lan := &net.TCPAddr{IP: net.ParseIP("192.168.1.4")}
+	if allowsRestart(direct, false) || !allowsRestart(direct, true) || !allowsRestart(lan, false) {
+		t.Fatal("直连未配置单机恢复时只能配对和检查")
+	}
+}

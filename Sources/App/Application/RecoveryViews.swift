@@ -614,7 +614,10 @@ private struct TimelineRow<Content: View>: View {
 
     private var managedDrillContent: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if !device.watch {
+            if device.needsConnectionTest {
+                Text("请先回到设备页，点「测试连接 · 不重启」。收到 Mac 回执后，再来这里演练。")
+                    .font(.callout)
+            } else if !device.watch {
                 Text("单机演练需要先在设备设置中开启「检查屏幕共享是否启动」。")
                     .font(.callout)
                     .foregroundStyle(.orange)
@@ -678,7 +681,7 @@ private struct TimelineRow<Content: View>: View {
 
     private var gatewayDrillContent: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("先在现场使用蜂窝网络通过独立中转或企业 VPN 实际完成一次重启、解锁和进入桌面，再点「仅检查状态」核实接收端上线，即可登记演练。")
+            Text("先在现场使用蜂窝网络通过 Tailscale 子网路由实际完成一次重启、解锁和进入桌面，再点「仅检查状态」核实接收端上线，即可登记演练。")
                 .font(.callout)
                 .foregroundStyle(.secondary)
             HStack(spacing: 10) {
@@ -710,9 +713,9 @@ struct HelpSheet: View {
                     SurfaceCard(spacing: 10) {
                         Label("先选对连接方式", systemImage: "network")
                             .font(.headline)
-                        helpRow("独立中转 / 企业 VPN", "通过获准内网或常在线子网路由直达目标，支持重启后原生 SSH 解锁 FileVault。")
+                        helpRow("局域网或子网路由", "通过局域网或常在线的 Tailscale 子网路由直达目标，支持重启后原生 SSH 解锁 FileVault。")
                         helpRow("单机模式", "公司仅有一台 Mac 时使用，需另行配置外部认证重启与登录前联网，并先在现场用蜂窝网络实测。")
-                        helpRow("节点小宝 / Tailscale", "Tailscale 可开启按需连接；节点小宝需先连接自定义组网再返回复查。")
+                        helpRow("Tailscale 直连", "可开启按需连接。未配置单机恢复时仅支持配对和检查，无法远程重启。")
                     }
 
                     SurfaceCard(spacing: 10) {

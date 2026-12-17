@@ -168,7 +168,7 @@ import SwiftUI
             if phase == .active { refreshCurrentDevice() }
         }
         .onChange(of: flow.statusExpired) { _, expired in
-            guard expired, phase == .active, actionTab == .restart, flow.pending == nil,
+            guard expired, phase == .active, actionTab == .restart || flow.library.current?.hasReceiver == true, flow.pending == nil,
                 password.isEmpty, !focused, !showDrillSheet, !showHelp, !showUpdate,
                 !showCode, !review, removal == nil, !finish, flow.outcome == nil else { return }
             refreshCurrentDevice()
@@ -316,8 +316,13 @@ import SwiftUI
         return VStack(alignment: .leading, spacing: 14) {
             if d.hasReceiver {
                 HStack {
-                    Text(!flow.online() ? "重启权限待核实" : (flow.permission == .allowed
-                        ? "本机已获授权" : (flow.permission == .denied ? "本机未获授权" : "重启权限待核实")))
+                    if !d.readyForRestart {
+                        Text(flow.permission == .denied ? "配对已撤销" :
+                            (flow.online() && flow.permission == .allowed ? "已配对 · 远程重启未开启" : "未开启远程重启"))
+                    } else {
+                        Text(!flow.online() ? "重启权限待核实" : (flow.permission == .allowed
+                            ? "本机已获授权" : (flow.permission == .denied ? "本机未获授权" : "重启权限待核实")))
+                    }
                     Spacer()
                     if d.recoveryName != nil { Text("MagicDNS 自动换址") }
                 }.font(.caption)
@@ -542,15 +547,14 @@ import SwiftUI
         switch route {
         case .home: return "wifi"
         case .tail: return "point.3.connected.trianglepath.dotted"
-        case .relay: return "arrow.triangle.swap"
-        case .netbird: return "network"
+        case .retired: return "exclamationmark.triangle"
         }
     }
 
     private func recoveryShortLabel(_ d: Device) -> String {
         switch d.recovery {
         case .untested: return "仅检查与解锁"
-        case .gateway: return d.rehearsed ? "独立中转 · 已演练" : "独立中转 · 未演练"
+        case .gateway: return d.rehearsed ? "局域网或子网路由 · 已演练" : "局域网或子网路由 · 未演练"
         case .managed: return d.rehearsed ? "单机模式 · 已演练" : "单机模式 · 未演练"
         }
     }
@@ -649,7 +653,7 @@ import SwiftUI
                     .foregroundStyle(MKTheme.brand)
                     .symbolEffect(.pulse, isActive: true)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(stepTitle).font(.headline)
+                    Text(flow.testingConnection ? "测试连接 · 不会重启" : stepTitle).font(.headline)
                     if !flow.note.isEmpty {
                         Text(flow.note)
                             .font(.callout)
@@ -703,7 +707,7 @@ import SwiftUI
 
     // 状态：日常待命主操作舱
     private func idleActionDeck(_ d: Device) -> some View {
-        let supportsRestart = d.hasReceiver && d.recovery != .untested
+        let supportsRestart = d.hasReceiver && d.readyForRestart
 
         return VStack(alignment: .leading, spacing: 14) {
             // 若有最新状态回执或说明，以轻横幅形式置顶反馈，避免与主按钮混在一起
@@ -711,41 +715,117 @@ import SwiftUI
                 noticeBanner(title: notice.title, detail: notice.detail, tone: notice.tone, time: flow.checkedAt)
             }
 
-            SurfaceCard(spacing: 16) {
-                if supportsRestart {
-                    Picker("操作模式", selection: $actionTab) {
-                        ForEach(ActionTab.allCases) { tab in
-                            Text(tab.rawValue).tag(tab)
+            if d.hasReceiver && flow.evidence != .locked {
+                connectionTestCard(d)
+            }
+
+            if d.hasReceiver && !supportsRestart && flow.evidence != .locked {
+                if !flow.online() {
+                    DisclosureGroup("文件保险箱解锁") { unlockActionView(d) }
+                }
+            } else {
+                SurfaceCard(spacing: 16) {
+                    if supportsRestart {
+                        Picker("操作模式", selection: $actionTab) {
+                            ForEach(ActionTab.allCases) { tab in
+                                Text(tab.rawValue).tag(tab)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                    } else {
+                        HStack {
+                            Label("文件保险箱解锁", systemImage: "lock.shield")
+                                .font(.headline)
+                            Spacer()
+                            Button("配置远程重启 ›") {
+                                reset()
+                                openImportInEditor = false
+                                draft = d
+                            }
+                            .font(.caption.weight(.medium))
+                            .buttonStyle(.plain)
+                            .foregroundStyle(MKTheme.brand)
                         }
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                } else {
-                    HStack {
-                        Label("文件保险箱解锁", systemImage: "lock.shield")
-                            .font(.headline)
-                        Spacer()
-                        Button("配置远程重启 ›") {
-                            reset()
-                            openImportInEditor = false
-                            draft = d
-                        }
-                        .font(.caption.weight(.medium))
-                        .buttonStyle(.plain)
-                        .foregroundStyle(MKTheme.brand)
+
+                    if supportsRestart && actionTab == .restart {
+                        restartActionView(d)
+                    } else {
+                        unlockActionView(d)
                     }
                 }
+            }
+        }
+    }
 
-                if supportsRestart && actionTab == .restart {
-                    restartActionView(d)
+    private func connectionTestCard(_ d: Device) -> some View {
+        SurfaceCard(spacing: 12) {
+            if let failure = flow.testFailure {
+                Label("连接测试未通过", systemImage: "exclamationmark.circle").foregroundStyle(.orange)
+                Text(failure).font(.callout)
+            } else if let date = d.connectionTestedAt {
+                Label("上次连接测试通过 · " + date.formatted(date: .abbreviated, time: .standard),
+                    systemImage: "checkmark.circle.fill").font(.callout)
+            } else if flow.online() && flow.permission == .allowed {
+                Text("已配对，先试一次连接").font(.headline)
+                Text("用 " + Vault.label + " 确认，Mac 收到后会回执。").font(.callout).foregroundStyle(.secondary)
+            }
+
+            if flow.online() && flow.permission == .allowed {
+                if Vault.supported {
+                    PrimaryActionButton(title: "测试连接 · 不重启", systemImage: "checkmark.message",
+                        disabled: !flow.canTestConnection) {
+                        guard phase == .active else { return }
+                        reset()
+                        flow.testConnection(expected: d)
+                    }
                 } else {
-                    unlockActionView(d)
+                    Text("请先在本机启用 Face ID 或 Touch ID。").foregroundStyle(.orange)
+                }
+            } else {
+                if flow.online() && flow.testFailure == nil {
+                    Text(flow.permission == .denied ? "这台手机已被移除，请重新扫码。" : "配对权限待确认，请在 Mac 开启接收并重新扫码。")
+                        .foregroundStyle(.orange)
+                }
+                HStack {
+                    Button("重新检查", systemImage: "arrow.clockwise") { flow.refreshPresence() }
+                        .disabled(flow.coolingDown)
+                    #if os(iOS)
+                        Button("重新扫码", systemImage: "qrcode.viewfinder") {
+                            openImportInEditor = true
+                            draft = d
+                        }
+                    #endif
+                }
+            }
+
+            if d.directTailscale && !d.readyForRestart {
+                if d.recovery == .untested {
+                    Text("当前只测试连接。需要远程重启时，在 Mac「接收重启 → 更新地址」配置单机恢复，再扫码同步。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    #if os(iOS)
+                        if flow.online() && flow.permission == .allowed {
+                            Button("同步 Mac 的新设置", systemImage: "qrcode.viewfinder") {
+                                openImportInEditor = true
+                                draft = d
+                            }
+                        }
+                    #endif
+                } else if d.needsConnectionTest {
+                    Text(d.rehearsed ? "已登记恢复演练，请重新测试连接。" : "直连重启前，先测试连接，再验证重启后能恢复桌面。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if !d.rehearsed {
+                    Text("连接已验证。还需在现场确认重启后可以重新连接，远程重启暂未开启。")
+                        .font(.callout)
+                    Button("查看恢复演练", systemImage: "checklist") { showDrillSheet = true }
                 }
             }
         }
     }
 
     private func latestNotice(_ d: Device) -> (title: String, detail: String?, tone: MKStatusTone)? {
+        if let failure = flow.restartError { return ("没有发起重启", failure, .warning) }
         if flow.statusExpired {
             return ("状态已过期", "请重新检查，确认接收端在线后再操作。", .neutral)
         }
@@ -834,19 +914,6 @@ import SwiftUI
                 .buttonStyle(.plain)
             }
 
-            if flow.online() && flow.permission != .allowed {
-                Text(flow.permission == .denied ? "Mac 未授权这台设备，请重新扫码申请。" : "重启权限待核实。请更新 Mac 端并重新扫码，或在设备设置中生成并保存本机公钥。")
-                    .font(.callout).foregroundStyle(.orange)
-            }
-            #if os(iOS)
-                if !flow.canRestart && !flow.coolingDown && flow.pending == nil {
-                    Button("重新扫码连接这台 Mac", systemImage: "qrcode.viewfinder") {
-                        openImportInEditor = true
-                        draft = d
-                    }
-                }
-            #endif
-
             PrimaryActionButton(
                 title: "重启并恢复连接 · \(Vault.label)",
                 systemImage: "arrow.clockwise",
@@ -858,11 +925,7 @@ import SwiftUI
                 flow.requestRestart(expected: d)
             }
 
-            if !Vault.supported {
-                Label("请先在本机启用 Face ID 或 Touch ID。", systemImage: "exclamationmark.circle")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            } else if d.recovery == .managed {
+            if d.recovery == .managed {
                 Text("单机模式依赖外部认证重启与登录前联网，归航无法校验外部授权是否仍有效。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1046,10 +1109,10 @@ import SwiftUI
 
     private func invalidDeviceCard(_ d: Device) -> some View {
         SurfaceCard(spacing: 12, tint: .orange) {
-            Label("设备配置不完整", systemImage: "exclamationmark.triangle.fill")
+            Label(RoutePlanner.select(d) == .retired ? "原连接方式已停用" : "设备配置不完整", systemImage: "exclamationmark.triangle.fill")
                 .font(.headline)
                 .foregroundStyle(.orange)
-            Text("当前设备的地址、账户或主机指纹有误，请编辑修正后再连接。")
+            Text(RoutePlanner.select(d) == .retired ? Route.retired.help : "当前设备的地址、账户或主机指纹有误，请编辑修正后再连接。")
                 .font(.callout)
                 .foregroundStyle(.secondary)
             PrimaryActionButton(title: "编辑设备配置", systemImage: "pencil") {
@@ -1196,18 +1259,19 @@ import SwiftUI
         guard !flow.busy, d.valid else { return false }
         if let old = next.devices.first(where: { $0.id == d.id }) {
             if flow.hasPending(old)
-                && (old.account != d.account || old.host != d.host || old.relay != d.relay
+                && (old.account != d.account || old.host != d.host
                     || old.receiverKey != d.receiverKey || old.recovery != d.recovery)
             {
                 return false
             }
-            if !old.samePlan(d) {
+            if !old.samePlan(d) || old.controllerKey != d.controllerKey {
+                d.connectionTestedAt = nil
                 d.registeredBoot = nil
                 d.observedReturn = nil
                 d.drillAt = nil
                 d.drillRoute = nil
             }
-            if old.account != d.account || old.host != d.host || old.relay != d.relay {
+            if old.account != d.account || old.host != d.host {
                 d.lastVerifiedRoute = nil
                 d.verifiedAt = nil
                 d.automaticRoute = false

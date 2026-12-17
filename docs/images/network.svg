@@ -32,8 +32,8 @@
   <g transform="translate(480 120)">
     <rect width="300" height="180" rx="90" fill="#DCEDEF"/>
     <text x="150" y="80" class="title" text-anchor="middle">私网</text>
-    <text x="150" y="112" font-size="15" class="muted" text-anchor="middle">内网 · 企业 VPN · Tailscale</text>
-    <text x="150" y="136" font-size="15" class="muted" text-anchor="middle">NetBird · 节点小宝</text>
+    <text x="150" y="112" font-size="15" class="muted" text-anchor="middle">局域网 · Tailscale</text>
+    <text x="150" y="136" font-size="15" class="muted" text-anchor="middle">直连或子网路由</text>
   </g>
   <path d="M790 210 H900" stroke="#086E75" stroke-width="3" marker-end="url(#arrow)"/>
 

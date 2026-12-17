@@ -70,10 +70,10 @@ extension Device {
         guard inForeground, active === context else { throw AccessFailure.cancelled }
         return value
     }
-    func restartKey(_ d: Device) async throws -> Data {
+    func receiverKey(_ d: Device, operation: ReceiverOperation) async throws -> Data {
         let context = LAContext()
         active = context
-        try await Pairing.approve(d, context: context)
+        try await Pairing.approve(d, operation: operation, context: context)
         // Face ID 完成回调可能早于应用恢复前台。沿用同一认证上下文，后台或已取消时禁止读密钥。
         for _ in 0..<40 {
             guard active === context else { throw AccessFailure.cancelled }
@@ -112,8 +112,7 @@ extension ConnectionServices {
                 await Task.detached { Vault.save(password, for: d) }.value
             }, persist: { $0.persist() },
             openShortcut: { route in
-                let name = route == .relay ? "Relay" : "Connect"
-                guard let url = URL(string: "shortcuts://run-shortcut?name=MiniKey%20" + name) else {
+                guard route == .tail, let url = URL(string: "shortcuts://run-shortcut?name=MiniKey%20Connect") else {
                     return false
                 }
                 #if os(macOS)
@@ -148,7 +147,19 @@ extension ConnectionServices {
             permission: { await $0.pairingState() },
             resolve: { name in
                 await Task.detached { resolveTailAddress(name) }.value
-            }, restartApproval: credentials.restartKey,
+            }, receiverApproval: credentials.receiverKey,
+            testConnection: { d, key, marker in
+                guard let peer = d.receiverKey, d.hasReceiver, marker.count == 32, key.count == 32 else {
+                    return .denied
+                }
+                let result = await Task.detached(priority: .userInitiated) {
+                    key.withUnsafeBytes { (ptr: UnsafeRawBufferPointer) in
+                        MKTestConnection(d.recovery == .managed ? 1 : 0, marker.base64EncodedString(),
+                            d.endpoint, peer, ptr.bindMemory(to: UInt8.self).baseAddress, 32)
+                    }
+                }.value
+                return RestartResult(rawValue: result) ?? .uncertain
+            },
             restart: { d, key, marker in
                 guard let peer = d.receiverKey, d.hasReceiver, marker.count == 32, key.count == 32 else {
                     return .denied
@@ -181,7 +192,7 @@ private func resolveTailAddress(_ name: String) -> String? {
         guard getnameinfo(item.ai_addr, item.ai_addrlen, &buf, socklen_t(buf.count), nil, 0, NI_NUMERICHOST) == 0
         else { return nil }
         let ip = String(decoding: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
-        guard MKAddress(ip, 1) == 1 else { return nil }
+        guard Route.isDirectIP(ip) else { return nil }
         addresses.insert(ip)
         result = item.ai_next
     }

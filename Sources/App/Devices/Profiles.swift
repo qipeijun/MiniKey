@@ -1,30 +1,51 @@
 import Foundation
 
 enum Route: String, CaseIterable, Identifiable, Codable, Sendable {
-    case home, tail, relay, netbird
+    /// 在同一局域网使用 Mac 的物理网卡地址。
+    case home
+    /// Tailscale 直连或经明确选择的子网路由连接。
+    case tail
+    /// 旧版已下线的线路，仅读取原有记录，禁止建立连接。
+    case retired
+
+    static let allCases: [Route] = [.home, .tail]
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        if raw == "relay" || raw == "netbird" { self = .retired }
+        else if let value = Route(rawValue: raw) { self = value }
+        else { throw DecodingError.dataCorruptedError(in: container, debugDescription: "无法识别连接方式") }
+    }
+
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .netbird: return "NetBird"
-        case .home: return "内网 / VPN"
+        case .home: return "局域网"
         case .tail: return "Tailscale"
-        case .relay: return "节点小宝"
+        case .retired: return "请重新选择网络"
         }
     }
     var help: String {
         switch self {
-        case .netbird: return "填写目标 Mac 的 NetBird 私网 IPv4。两端需先加入同一获批网络。目标端通过系统服务启动，仍需先解锁磁盘。"
-        case .home: return "使用本地网络或获得授权的企业 VPN 到达目标内网地址。"
-        case .tail: return "可在 Tailscale 开启按需连接。通过独立子网路由访问内网 IP，不用 Mac mini 自己的 100 地址。"
-        case .relay: return "先连接节点小宝。使用另一台在线设备通过「自定义组网」映射出的地址。"
+        case .home: return "使用同一局域网内的 Mac 地址。"
+        case .tail: return "直连请填 Mac 的 Tailscale 地址。仅在已配置子网路由时填写局域网地址。"
+        case .retired: return "原线路已停用，请在 Mac 更新地址后重新扫码。"
         }
+    }
+
+    static func isDirectIP(_ host: String) -> Bool {
+        !host.utf8.contains(0) && MKAddress(host, 1) == 1 && MKAddress(host, 0) != 1
+    }
+
+    func accepts(_ host: String) -> Bool {
+        self != .retired && !host.utf8.contains(0) && MKAddress(host, self == .tail ? 1 : 0) == 1
     }
 }
 struct Device: Codable, Identifiable, Equatable, Sendable {
     var id = UUID()
     var name = ""
     var host = ""
-    var relay = ""
     var user = ""
     var pin = ""
     var route: Route = .home
@@ -34,40 +55,31 @@ struct Device: Codable, Identifiable, Equatable, Sendable {
     var verifiedAt: Date?
     var automaticRoute: Bool?
     var useShortcut: Bool?
-    var openRelayShortcut: Bool?
-    var promptRelayOnFailure: Bool?
     var identityBlocked: Bool?
     var receiverKey: String?
     // 仅缓存控制端公钥供只读核验，私钥仍保留在生物识别钥匙串。
     var controllerKey: String?
     var magicDNS: String?
+    // 只记录已验证的控制端收到 Mac 测试回执的时间，不能用于判断实时在线。
+    var connectionTestedAt: Date?
     var mode: RecoveryMode?
     var registeredBoot: Data?
     var observedReturn: Date?
     var drillAt: Date?
     var drillRoute: Route?
-    var endpoint: String { RoutePlanner.select(self) == .relay ? relay : host }
-    var automaticPreparation: Bool {
-        switch RoutePlanner.select(self) {
-        case .home, .netbird: return false
-        case .tail: return useShortcut == true
-        case .relay: return openRelayShortcut == true && promptRelayOnFailure == true
-        }
-    }
+    var endpoint: String { host }
+    var automaticPreparation: Bool { RoutePlanner.select(self) == .tail && useShortcut == true }
     var valid: Bool {
         guard !name.isEmpty, name.count <= 38,
-            ![name, host, relay, user, pin].contains(where: { $0.utf8.contains(0) }),
-            MKAddress(
-                host,
-                (RoutePlanner.select(self) == .netbird
-                    || (recovery == .managed && RoutePlanner.select(self) == .tail)) ? 1 : 0) == 1,
-            relay.isEmpty || MKAddress(relay, 1) == 1
+            ![name, user, pin].contains(where: { $0.utf8.contains(0) }),
+            RoutePlanner.select(self).accepts(host),
+            !(recovery == .gateway && Route.isDirectIP(host))
         else { return false }
         return MKValid(endpoint, user, pin) == 1
     }
     var trimmed: Device {
         var d = self
-        for path in [\Device.host, \Device.user, \Device.pin, \Device.name, \Device.relay] {
+        for path in [\Device.host, \Device.user, \Device.pin, \Device.name] {
             d[keyPath: path] = self[keyPath: path].trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return d
@@ -123,9 +135,8 @@ struct LibraryState: Codable {
 
 enum RoutePlanner {
     static func select(_ d: Device) -> Route {
-        if d.automaticRoute == true, let last = d.lastVerifiedRoute,
-            d.verifiedAt != nil, last != .relay || !d.relay.isEmpty
-        {
+        if d.route == .retired { return .retired }
+        if d.automaticRoute == true, let last = d.lastVerifiedRoute, d.verifiedAt != nil {
             return last
         }
         return d.route

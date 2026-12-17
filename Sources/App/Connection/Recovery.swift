@@ -1,18 +1,23 @@
 import Foundation
 
 enum RecoveryMode: String, Codable, CaseIterable, Sendable {
-    case untested, gateway, managed
+    /// 仅检查连接与解锁，不允许请求重启。
+    case untested
+    /// 通过局域网或独立的 Tailscale 子网路由恢复。
+    case gateway
+    /// 目标端已部署外部认证重启和登录前联网。
+    case managed
     var title: String {
         switch self {
         case .untested: return "仅检查与解锁"
-        case .gateway: return "独立中转或企业 VPN"
+        case .gateway: return "局域网或子网路由"
         case .managed: return "单机 · 已部署认证重启"
         }
     }
     var guidance: String {
         switch self {
         case .untested: return "默认不发起重启。先在现场验证重启后还能从外网进入桌面。"
-        case .gateway: return "需要另一台常在线设备、子网路由或公司批准的 VPN 网关，磁盘解锁前就能到达 Mac。"
+        case .gateway: return "外网访问需要另一台常在线的 Tailscale 子网路由，能在磁盘解锁前到达 Mac。"
         case .managed: return "先在目标端准备认证重启、登录前联网与屏幕共享。演练只检查连接，不会主动重启或输入密码。"
         }
     }
@@ -31,6 +36,13 @@ enum BootEvidence: Int32, Sendable {
         case .receiverChanged: return "接收端公钥不符，请在现场重新配对"
         }
     }
+}
+
+enum ReceiverOperation: Sendable {
+    /// 仅请求已配对的 Mac 回执，不触发重启倒计时。
+    case test
+    /// 单独确认后，请求正常重启。
+    case restart
 }
 
 enum RestartResult: Int32, Sendable {
@@ -101,13 +113,21 @@ struct RecoveryRecord: Codable, Equatable, Sendable {
 
 extension Device {
     var recovery: RecoveryMode { mode ?? .untested }
+    var directTailscale: Bool { RoutePlanner.select(self) == .tail && Route.isDirectIP(host) }
+    var needsConnectionTest: Bool { directTailscale && connectionTestedAt == nil }
+
+    /// 直连时，当前可达无法证明磁盘解锁后能重新连接。
+    var readyForRestart: Bool {
+        guard recovery != .untested else { return false }
+        guard directTailscale else { return true }
+        return recovery == .managed && !needsConnectionTest && rehearsed
+    }
     var hasReceiver: Bool {
         guard let receiverKey, let data = Data(base64Encoded: receiverKey) else { return false }
         return data.count == 32 && data.base64EncodedString() == receiverKey
     }
     func samePlan(_ other: Device) -> Bool {
         id == other.id && pin == other.pin && user == other.user && host == other.host
-            && relay == other.relay
             && RoutePlanner.select(self) == RoutePlanner.select(other) && receiverKey == other.receiverKey
             && recovery == other.recovery && (recovery != .managed || watch == other.watch)
     }
@@ -128,14 +148,13 @@ extension Device {
 // All imported fields are advisory. No UUID, trust, receipts, routing automation or keychain state.
 struct DeviceTransfer: Codable {
     let version: Int
-    let name, host, user, relay: String
+    let name, host, user: String
     let route: Route
     init(_ d: Device) {
         version = 1
         name = d.name
         host = d.host
         user = d.user
-        relay = d.relay
         route = RoutePlanner.select(d)
     }
     func encode() throws -> String {
@@ -147,11 +166,9 @@ struct DeviceTransfer: Codable {
             value.version == 1
         else { return nil }
         var d = Device(
-            name: value.name, host: value.host, relay: value.relay, user: value.user,
+            name: value.name, host: value.host, user: value.user,
             pin: "SHA256:" + String(repeating: "A", count: 43), route: value.route
         ).trimmed
-        // Validate the address without silently importing an authenticated-restart policy.
-        if d.route == .tail && MKAddress(d.host, 0) != 1 { d.mode = .managed }
         guard d.valid else { return nil }
         d.mode = nil
         d.pin = ""
@@ -187,11 +204,13 @@ struct ReceiverTrust: Codable, Equatable {
     let version: Int
     var ip: String
     let receiver: String
-    let managed: Bool
+    var managed: Bool
     var paused: Bool
     var peers: [TrustedController]
     var tailNodeID: String?
     var preferredRoute: Route?
+
+    var checkOnly: Bool { Route.isDirectIP(ip) && !managed }
 
     static func validKey(_ value: String) -> Bool {
         guard let raw = Data(base64Encoded: value) else { return false }
@@ -230,11 +249,32 @@ struct PairingInvite: Codable {
     var token: String?
     var magicDNS: String?
 
-    var mode: RecoveryMode { managed ? .managed : .gateway }
+    var mode: RecoveryMode {
+        if managed { return .managed }
+        return Route.isDirectIP(host) ? .untested : .gateway
+    }
 
-    static func validHost(_ host: String, route: Route, managed: Bool) -> Bool {
-        let mapped = route == .netbird || (route == .tail && managed)
-        return !host.utf8.contains(0) && MKAddress(host, mapped ? 1 : 0) == 1
+    func failureMessage(_ reason: Verification) -> String {
+        switch reason {
+        case .mismatch: return "SSH 指纹不符，已停止配对。请在 Mac 核对主机身份。"
+        case .offline: return "手机没有可用网络。联网后点「重新连接」。"
+        case .denied: return "请在 iPhone「设置 → 隐私与安全性 → 本地网络」允许归航访问后重新连接。"
+        case .invalid: return "地址或主机指纹无效，请在 Mac 刷新配对码后再扫。"
+        case .incompatible: return "无法验证远程登录服务，请在 Mac 核对 ED25519 主机密钥。"
+        case .cancelled: return "检查已取消，请重新连接。"
+        case .verified: return ""
+        case .unavailable: break
+        }
+        if route == .tail && !Route.isDirectIP(host) {
+            return "无法通过子网路由访问 Mac。若要直连，请在 Mac 更新地址，选择 Tailscale 直连并重新扫码。"
+        }
+        let network = route == .tail ? "两端已连接同一 Tailscale 网络" : "两端在同一局域网，且已允许本地网络访问"
+        return "尚未连到 Mac 的远程登录服务。请确认" + network + "，再点「重新连接」。"
+    }
+
+    var connectionTitle: String {
+        guard route == .tail else { return route.title }
+        return Route.isDirectIP(host) ? "Tailscale 直连" : "Tailscale 子网路由"
     }
 
     func encode() throws -> String {
@@ -245,23 +285,23 @@ struct PairingInvite: Codable {
         guard payload.utf8.count <= 2048, payload.hasPrefix(prefix),
             let value = try? JSONDecoder().decode(Self.self, from: Data(payload.dropFirst(prefix.count).utf8)),
             (1...38).contains(value.name.count), value.name.rangeOfCharacter(from: .controlCharacters) == nil,
-            validHost(value.host, route: value.route, managed: value.managed),
+            value.route.accepts(value.host),
             ReceiverTrust.validKey(value.receiver),
             value.token.map(ReceiverTrust.validKey) ?? true,
-            value.magicDNS.map({ value.managed && value.route == .tail && Self.validDNS($0) }) ?? true,
+            value.magicDNS.map({ value.route == .tail && Route.isDirectIP(value.host) && Self.validDNS($0) }) ?? true,
             !value.user.utf8.contains(0), value.fingerprint?.utf8.contains(0) != true,
             MKValid(value.host, value.user, value.fingerprint ?? "SHA256:" + String(repeating: "A", count: 43)) == 1
         else { return nil }
         return value
     }
 
-    /// 仅对现场邀请自动申请。节点小宝缺少映射或旧版码缺少令牌时保留人工入口。
+    /// 仅对现场邀请自动申请。旧版码缺少令牌时保留人工入口。
     func canConnectAfterScan(_ device: Device) -> Bool {
         guard let token, ReceiverTrust.validKey(token), let fingerprint,
             device.receiverKey == receiver, device.pin == fingerprint, device.user == user,
             device.host == host, device.recovery == mode, RoutePlanner.select(device) == route,
             device.identityBlocked != true, device.valid else { return false }
-        return route != .relay || !device.relay.isEmpty
+        return true
     }
 
     static func validDNS(_ name: String) -> Bool {
@@ -277,10 +317,20 @@ struct PairingInvite: Codable {
         let matches = devices.filter { $0.receiverKey == receiver }
         guard !matches.isEmpty else { return draft }
         guard matches.count == 1, var d = matches.first, d.pin == fingerprint, d.user == user,
-            d.recovery == mode, d.identityBlocked != true else { return nil }
+            d.identityBlocked != true else { return nil }
+        // 模式变更必须通过现场申请，随后还要由目标端按新模式回执。旧演练不沿用。
+        if d.recovery != mode {
+            guard let token, ReceiverTrust.validKey(token) else { return nil }
+            d.drillAt = nil
+            d.drillRoute = nil
+            d.registeredBoot = nil
+            d.observedReturn = nil
+            d.connectionTestedAt = nil
+        }
+        d.mode = mode
         d.host = host
         d.magicDNS = magicDNS
-        if RoutePlanner.select(d) != route {
+        if RoutePlanner.select(d) != route || d.route != route {
             d.route = route
             d.automaticRoute = false
         }
@@ -309,7 +359,7 @@ enum PairingState: Int32, Sendable {
 
 extension Device {
     var recoveryName: String? {
-        guard recovery == .managed, RoutePlanner.select(self) == .tail, hasReceiver,
+        guard recovery != .gateway, Route.isDirectIP(host), RoutePlanner.select(self) == .tail, hasReceiver,
             let magicDNS, PairingInvite.validDNS(magicDNS) else { return nil }
         return magicDNS
     }
@@ -345,7 +395,7 @@ struct TailNode: Equatable, Sendable {
         }
         guard let status = try? JSONDecoder().decode(Status.self, from: data),
             status.BackendState == "Running", !status.Self.ID.isEmpty else { return nil }
-        let ips = status.Self.TailscaleIPs.filter { !$0.utf8.contains(0) && MKAddress($0, 1) == 1 }
+        let ips = status.Self.TailscaleIPs.filter(Route.isDirectIP)
         guard ips.count == 1 else { return nil }
         var name = status.Self.DNSName?.lowercased() ?? ""
         if name.last == "." { name.removeLast() }
@@ -356,7 +406,7 @@ struct TailNode: Equatable, Sendable {
 
 extension ReceiverTrust {
     func following(_ node: TailNode) -> Self? {
-        guard managed, !paused, preferredRoute == .tail, tailNodeID == node.id,
+        guard !paused, preferredRoute == .tail, tailNodeID == node.id, Route.isDirectIP(ip), Route.isDirectIP(node.ip),
             node.ip != ip else { return nil }
         var updated = self
         updated.ip = node.ip
@@ -378,6 +428,7 @@ struct DeviceCheck: Sendable {
     var title: String {
         switch evidence {
         case .system:
+            if !device.readyForRestart && permission == .allowed { return "在线 · 已配对" }
             switch permission {
             case .allowed: return "在线 · 已授权"
             case .denied: return "在线 · 未授权"
@@ -388,5 +439,47 @@ struct DeviceCheck: Sendable {
         case .changed, .receiverChanged: return "身份异常"
         case .down: return "离线或不可达"
         }
+    }
+}
+
+struct LocalInterfaceAddress: Identifiable, Hashable {
+    let iface: String
+    let ip: String
+    let network: String?
+    var isLAN: Bool { iface.hasPrefix("en") }
+    var title: String { network ?? (isLAN ? "局域网" : "其他网络 · 请核对来源") }
+    var id: String { "\(iface)-\(ip)" }
+}
+
+/// 同一条 Tailscale 线路只有显式选择子网路由时才使用物理网卡。
+enum ReceiverPath: String, CaseIterable {
+    /// 同一局域网，绑定本机物理网卡。
+    case lan = "局域网"
+    /// 直连本机 Tailscale 节点。
+    case direct = "Tailscale 直连"
+    /// 由另一台 Tailscale 设备路由至本机局域网地址。
+    case subnet = "Tailscale 子网路由"
+
+    var route: Route { self == .lan ? .home : .tail }
+
+    static func saved(_ trust: ReceiverTrust) -> Self? {
+        guard trust.preferredRoute != .retired else { return nil }
+        if Route.isDirectIP(trust.ip) { return trust.preferredRoute == .home ? nil : .direct }
+        return trust.preferredRoute == .tail ? .subnet : .lan
+    }
+
+    func choices(_ interfaces: [LocalInterfaceAddress], node: TailNode?) -> [LocalInterfaceAddress] {
+        interfaces.filter { entry in
+            if self == .direct {
+                guard Route.isDirectIP(entry.ip) else { return false }
+                if let node { return entry.ip == node.ip }
+                return entry.network == "Tailscale"
+            }
+            return entry.isLAN && entry.network != "Tailscale" && Route.home.accepts(entry.ip)
+        }
+    }
+
+    func matches(_ ip: String, interfaces: [LocalInterfaceAddress], node: TailNode?) -> Bool {
+        choices(interfaces, node: node).contains { $0.ip == ip }
     }
 }
