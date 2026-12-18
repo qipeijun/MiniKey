@@ -265,152 +265,6 @@
         }
     }
 
-    @MainActor struct LocalSetup: View {
-        @Binding var ip: String
-        @Binding var prepared: Bool
-        @State private var message = ""
-        @State private var checkedIP = ""
-        @State private var checking = false
-
-        var body: some View {
-            VStack(alignment: .leading, spacing: 12) {
-                stepBox(number: "1", title: "配置可持续使用的认证重启（外部工具）") {
-                    HStack(spacing: 8) {
-                        installed(
-                            ["Password Utility"], title: "Password Utility",
-                            page: "https://twocanoes.com/products/mac/password-utility/")
-                        Link(
-                            "查看配置说明",
-                            destination: URL(
-                                string: "https://twocanoes.com/knowledge-base/password-utility-admin-guide/")!
-                        )
-                        .font(.caption)
-                    }
-                }
-
-                stepBox(number: "2", title: "启用登录前组网并核验本机屏幕共享") {
-                    HStack(spacing: 8) {
-                        installed(
-                            ["Tailscale"], title: "Tailscale",
-                            page: "https://tailscale.com/download/mac")
-                        Button {
-                            runCheck()
-                        } label: {
-                            if checking {
-                                HStack(spacing: 6) {
-                                    ProgressView().controlSize(.small)
-                                    Text("检查中…")
-                                }
-                            } else {
-                                Label(
-                                    checkedIP == ip && !ip.isEmpty ? "已核验本机与共享" : "检查本机地址与共享",
-                                    systemImage: checkedIP == ip && !ip.isEmpty
-                                        ? "checkmark.circle.fill" : "stethoscope"
-                                )
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(checkedIP == ip && !ip.isEmpty ? .green : MKTheme.brand)
-                        .controlSize(.small)
-                        .disabled(checking || ip.isEmpty)
-                    }
-
-                    if !message.isEmpty {
-                        Text(message)
-                            .font(.caption)
-                            .foregroundStyle(checkedIP == ip && !ip.isEmpty ? .green : .orange)
-                    }
-                }
-
-                Toggle("我已配置外部认证重启，并确认了解登录前联网条件", isOn: $prepared)
-                    .font(.callout)
-                    .disabled(ip.isEmpty || checkedIP != ip || checking)
-            }
-            .padding(12)
-            .background(MKTheme.subtleFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .task(id: ip) {
-                prepared = false
-                checkedIP = ""
-                message = ""
-                checking = false
-                guard !ip.isEmpty else { return }
-                do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
-                guard !checking, checkedIP != ip else { return }
-                await checkSharing(ip)
-            }
-        }
-
-        private func stepBox<Content: View>(
-            number: String, title: String, @ViewBuilder content: () -> Content
-        ) -> some View {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Text(number)
-                        .font(.caption2.bold())
-                        .foregroundStyle(.white)
-                        .frame(width: 18, height: 18)
-                        .background(MKTheme.brand, in: Circle())
-                    Text(title)
-                        .font(.caption.weight(.semibold))
-                }
-                content()
-                    .padding(.leading, 26)
-            }
-        }
-
-        private func runCheck() {
-            Task { await checkSharing(ip) }
-        }
-
-        private func checkSharing(_ target: String) async {
-            guard !checking, !Task.isCancelled else { return }
-            prepared = false
-            checkedIP = ""
-            checking = true
-            let supported = await Task.detached {
-                guard !target.utf8.contains(0), MKLocalInterface(target) == 1 else {
-                    return 0
-                }
-                return MKScreenReady(target, 0) == 1 ? 2 : 1
-            }.value
-            guard !Task.isCancelled, ip == target else { return }
-            checking = false
-            switch supported {
-            case 2:
-                checkedIP = target
-                message = "当前地址属于本机且屏幕共享已响应，建议先在现场演练。"
-            case 1:
-                message = "未收到屏幕共享响应，请在系统设置开启「屏幕共享」。"
-            default:
-                message = "请填写或选择本机已连接的私网接口 IPv4。"
-            }
-        }
-
-        @ViewBuilder private func installed(_ names: [String], title: String, page: String) -> some View {
-            if let location = names.map({ URL(fileURLWithPath: "/Applications/" + $0 + ".app") }).first(
-                where: { FileManager.default.fileExists(atPath: $0.path) })
-            {
-                Button("打开 " + title) {
-                    Task {
-                        guard let entry = DesktopApps.validate(location) else {
-                            message = "请重新核对应用签名。"
-                            return
-                        }
-                        do {
-                            _ = try await NSWorkspace.shared.openApplication(
-                                at: entry.url, configuration: NSWorkspace.OpenConfiguration())
-                        } catch { message = "未能打开应用，请从「应用程序」手动打开。" }
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            } else {
-                Link(title + " 官网", destination: URL(string: page)!)
-                    .font(.caption)
-            }
-        }
-    }
-
     // MARK: - 方案 B：认证重启（跳过本次文件保险箱）与登录前 tailscaled 检测
 
     /// 认证重启运行状态快照。
@@ -588,7 +442,7 @@
             return runAppleScript("do shell script \"\(escaped)\" with administrator privileges")
         }
 
-        private static func runAppleScript(_ source: String) -> Bool {
+        nonisolated static func runAppleScript(_ source: String) -> Bool {
             guard let script = NSAppleScript(source: source) else { return false }
             var error: NSDictionary?
             script.executeAndReturnError(&error)
@@ -629,7 +483,7 @@
             }.value
         }
 
-        nonisolated private static func runSimple(_ executable: String, args: [String]) -> (exitCode: Int32, output: String) {
+        nonisolated static func runSimple(_ executable: String, args: [String], timeoutSeconds: Double = 6) -> (exitCode: Int32, output: String) {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: executable)
             proc.arguments = args
@@ -637,6 +491,9 @@
             proc.standardOutput = pipe
             proc.standardError = pipe
             do { try proc.run() } catch { return (-1, "") }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSeconds) {
+                if proc.isRunning { proc.terminate() }
+            }
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             proc.waitUntilExit()
             return (proc.terminationStatus, String(decoding: data, as: UTF8.self))
@@ -664,145 +521,423 @@
         }
     }
 
-    /// Mac 端「方案 B：跳过文件保险箱重启」傻瓜式配置卡片。
-    @MainActor struct AuthRestartCard: View {
-        @State private var status: AuthRestartStatus?
-        @State private var password = ""
-        @State private var working = false
-        @State private var feedback = ""
-        @State private var feedbackIsError = false
+    // MARK: - 环境与插件状态检测及一键安装
 
-        private let daemonSetupCommand = """
-        osascript -e 'quit app "Tailscale"' && brew install tailscale && sudo $(brew --prefix)/bin/tailscaled install-system-daemon && sudo $(brew --prefix)/bin/tailscale up
-        """
+    /// 本机远程登录（SSH）检测状态。
+    enum RemoteLoginState: Equatable, Sendable {
+        /// 远程登录正常开启，且本机回环或所选地址验证通过。
+        case ready
+        /// 本机已开启远程登录，但当前所选私网地址无法验证。
+        case unreachableOnSelectedIP
+        /// 远程登录未开启或暂未响应。
+        case off
+        /// 缺少或无法解析 ED25519 主机公钥，或协议不兼容。
+        case keyIssue
+    }
 
-        private let conflictFixCommand = """
-        osascript -e 'quit app "Tailscale"' && sudo rm -f /usr/local/bin/tailscale && sudo ln -sf $(brew --prefix)/bin/tailscale /usr/local/bin/tailscale && sudo launchctl kickstart -k system/com.tailscale.tailscaled && sudo tailscale up
-        """
+    /// 本机屏幕共享（VNC）检测状态。
+    enum ScreenSharingState: Equatable, Sendable {
+        /// 屏幕共享已开启并响应。
+        case ready
+        /// 本机已开启，但当前所选私网地址暂不可达。
+        case unreachableOnSelectedIP
+        /// 屏幕共享未开启。
+        case off
+    }
 
-        var body: some View {
-            SurfaceCard(spacing: 14) {
-                HStack {
-                    Label("免锁盘重启", systemImage: "lock.open.desktopcomputer")
-                        .font(.headline)
-                    Spacer()
-                    if let status {
-                        if !status.fileVaultOn {
-                            StatusPill(title: "无需配置", tone: .online)
-                        } else if status.enabled && status.preLoginNetworkClean {
-                            StatusPill(title: "已就绪", tone: .online)
-                        } else if status.guiTailscaleConflict {
-                            StatusPill(title: "网络冲突", tone: .warning)
-                        } else if status.enabled {
-                            StatusPill(title: "待配网络", tone: .warning)
-                        } else {
-                            StatusPill(title: "未开启", tone: .neutral)
+    /// 本机 Tailscale 系统级服务（tailscaled）安装与运行状态。
+    enum TailscalePluginState: Equatable, Sendable {
+        /// 系统级 tailscaled 已安装运行、无图形版冲突且已在线。
+        case ready(ip: String, version: String)
+        /// 系统级 tailscaled 与图形版 Tailscale.app 同时运行，会抢占路由导致登录界面离线。
+        case conflict
+        /// 系统级 tailscaled 已运行但尚未登录或未上线，附带可选授权链接。
+        case needsLogin(authURL: String?)
+        /// 已安装 tailscaled LaunchDaemon，但服务当前未运行。
+        case daemonStopped
+        /// 已安装 tailscaled 二进制文件，但尚未注册为系统守护进程。
+        case daemonNotRegistered
+        /// 仅安装了图形版 Tailscale.app（登录后才联网，重启锁屏后外网连不上）。
+        case guiOnly
+        /// 未检测到任何 Tailscale 安装。
+        case notInstalled
+    }
+
+    /// 已检测到的远程桌面工具条目。
+    struct RemoteDesktopApp: Equatable, Sendable, Identifiable {
+        /// 应用显示名称。
+        let name: String
+        /// 本地 `.app` 路径，未安装时为 nil。
+        let path: String?
+        /// 官网下载页地址。
+        let downloadURL: String
+        /// 是否正在运行（含后台服务）。
+        let running: Bool
+
+        var id: String { name }
+        var installed: Bool { path != nil }
+    }
+
+    /// 本机环境与插件检测快照。
+    struct EnvironmentSnapshot: Equatable, Sendable {
+        /// 远程登录（SSH）状态。
+        let remoteLogin: RemoteLoginState
+        /// 屏幕共享（VNC）状态。
+        let screenSharing: ScreenSharingState
+        /// Tailscale 系统服务状态。
+        let tailscale: TailscalePluginState
+        /// 认证重启与文件保险箱状态。
+        let authRestart: AuthRestartStatus
+        /// 检测到的 Homebrew 路径，未安装时为 nil。
+        let brewPath: String?
+        /// 检测到的 tailscale CLI 路径，未安装时为 nil。
+        let tailscaleCLIPath: String?
+        /// 检测到的 tailscaled 二进制路径，未安装时为 nil。
+        let tailscaledBinaryPath: String?
+        /// 本机常见远程桌面工具检测结果。
+        let remoteDesktops: [RemoteDesktopApp]
+    }
+
+    /// 本机插件状态检测与安装执行器（macOS 专用）。
+    enum SystemEnvironment {
+        private static let daemonPlist = "/Library/LaunchDaemons/com.tailscale.tailscaled.plist"
+        private static let sharingSettingsURL = "x-apple.systempreferences:com.apple.Sharing-Settings.extension"
+
+        nonisolated static func inspect(targetIP: String) async -> EnvironmentSnapshot {
+            let auth = await AuthRestart.inspect()
+            return await Task.detached(priority: .utility) {
+                let fm = FileManager.default
+                let host = targetIP.trimmingCharacters(in: .whitespacesAndNewlines)
+                let hostValid = !host.isEmpty && !host.utf8.contains(0) && MKLocalInterface(host) == 1
+
+                let ssh = inspectRemoteLogin(host: hostValid ? host : nil)
+                let vnc = inspectScreenSharing(host: hostValid ? host : nil)
+
+                let psOutput = AuthRestart.runSimple("/bin/ps", args: ["-eo", "comm"]).output
+                let processes = psOutput.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+
+                let brewPath = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
+                    .first { fm.isExecutableFile(atPath: $0) }
+                let cliPath = [
+                    "/opt/homebrew/bin/tailscale",
+                    "/usr/local/bin/tailscale",
+                    "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                    "/usr/bin/tailscale",
+                ].first { fm.isExecutableFile(atPath: $0) }
+                let daemonBin = ["/opt/homebrew/bin/tailscaled", "/usr/local/bin/tailscaled"]
+                    .first { fm.isExecutableFile(atPath: $0) }
+
+                let tailscale = inspectTailscale(
+                    cliPath: cliPath,
+                    daemonBin: daemonBin,
+                    processes: processes
+                )
+
+                let uuPath = ["/Applications/UURemote.app", "/Applications/UU远程.app"]
+                    .first { fm.fileExists(atPath: $0) }
+                let uuRunning = processes.contains { $0.localizedCaseInsensitiveContains("uuremote") }
+                let jumpPath = ["/Applications/Jump Desktop Connect.app"]
+                    .first { fm.fileExists(atPath: $0) }
+                let jumpRunning = processes.contains { $0.localizedCaseInsensitiveContains("jump desktop") }
+
+                return EnvironmentSnapshot(
+                    remoteLogin: ssh,
+                    screenSharing: vnc,
+                    tailscale: tailscale,
+                    authRestart: auth,
+                    brewPath: brewPath,
+                    tailscaleCLIPath: cliPath,
+                    tailscaledBinaryPath: daemonBin,
+                    remoteDesktops: [
+                        RemoteDesktopApp(name: "UU 远程", path: uuPath, downloadURL: "https://uuyc.163.com/", running: uuRunning),
+                        RemoteDesktopApp(name: "Jump Desktop Connect", path: jumpPath, downloadURL: "https://jumpdesktop.com/connect/", running: jumpRunning),
+                    ]
+                )
+            }.value
+        }
+
+        nonisolated private static func inspectRemoteLogin(host: String?) -> RemoteLoginState {
+            var bytes = [UInt8](repeating: 0, count: 50)
+            let status = MKLocalHostFingerprint(&bytes, 50)
+            let pin = String(decoding: bytes, as: UTF8.self)
+            switch status {
+            case 0:
+                return .off
+            case 1:
+                if let host {
+                    let check = Verification(rawValue: MKCheck(MKNewCheck(), host, pin, 0)) ?? .unavailable
+                    switch check {
+                    case .verified:
+                        return .ready
+                    case .incompatible, .mismatch:
+                        return .keyIssue
+                    default:
+                        return probeLoopback(port: 22) ? .unreachableOnSelectedIP : .off
+                    }
+                }
+                return probeLoopback(port: 22) ? .ready : .off
+            default:
+                return .keyIssue
+            }
+        }
+
+        nonisolated private static func inspectScreenSharing(host: String?) -> ScreenSharingState {
+            if let host, MKScreenReady(host, 0) == 1 {
+                return .ready
+            }
+            if probeLoopback(port: 5900) {
+                return host == nil ? .ready : .unreachableOnSelectedIP
+            }
+            return .off
+        }
+
+        nonisolated private static func inspectTailscale(
+            cliPath: String?,
+            daemonBin: String?,
+            processes: [String]
+        ) -> TailscalePluginState {
+            let fm = FileManager.default
+            let plistInstalled = fm.fileExists(atPath: daemonPlist) || ((try? fm.contentsOfDirectory(atPath: "/Library/LaunchDaemons"))?.contains {
+                $0.lowercased().contains("tailscale") && $0.hasSuffix(".plist")
+            } ?? false)
+            let daemonRunning = processes.contains { $0.hasSuffix("/tailscaled") || $0 == "tailscaled" }
+            let guiInstalled = fm.fileExists(atPath: "/Applications/Tailscale.app")
+            let guiRunning = processes.contains {
+                $0.contains("/Applications/Tailscale.app/") || $0.contains("io.tailscale.ipn.macsys")
+            }
+
+            if plistInstalled && guiRunning {
+                return .conflict
+            }
+            if plistInstalled && !daemonRunning {
+                return .daemonStopped
+            }
+            if plistInstalled && daemonRunning {
+                if let cliPath {
+                    let res = AuthRestart.runSimple(cliPath, args: ["status", "--json", "--peers=false"], timeoutSeconds: 4)
+                    if res.exitCode == 0, let data = res.output.data(using: .utf8) {
+                        if let node = TailNode.decode(data) {
+                            let ver = decodeVersion(data)
+                            return .ready(ip: node.ip, version: ver)
+                        }
+                        if let auth = decodeAuthState(data), auth.state != "Running" {
+                            return .needsLogin(authURL: auth.url)
                         }
                     }
                 }
+                return .needsLogin(authURL: nil)
+            }
+            if daemonBin != nil {
+                return .daemonNotRegistered
+            }
+            if guiInstalled {
+                return .guiOnly
+            }
+            return .notInstalled
+        }
 
-                if let status {
-                    if !status.fileVaultOn {
-                        Text("这台 Mac 没有开启文件保险箱，手机重启时不会停在锁盘界面。")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text("保留文件保险箱加密保护，手机发起重启时自动跳过锁盘直达登录界面，再用 Jump Desktop 远程登录即可。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+        private struct TailscaleBrief: Decodable {
+            let BackendState: String?
+            let AuthURL: String?
+            let Version: String?
+        }
 
-                        // 第 1 项：认证重启
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 8) {
-                                Image(systemName: status.enabled ? "checkmark.circle.fill" : "circle.dashed")
-                                    .foregroundStyle(status.enabled ? .green : .orange)
-                                Text(status.enabled ? "1. 认证重启已开启（重启自动跳过锁盘）" : "1. 开启认证重启（输入一次本机密码）")
-                                    .font(.subheadline.weight(.semibold))
-                                Spacer()
-                                if status.enabled {
-                                    Button("关闭", role: .destructive) {
-                                        let res = AuthRestart.disable()
-                                        feedback = res.message
-                                        feedbackIsError = !res.ok
-                                        Task { await refresh() }
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                    .disabled(working)
-                                }
-                            }
+        nonisolated private static func decodeVersion(_ data: Data) -> String {
+            guard let raw = (try? JSONDecoder().decode(TailscaleBrief.self, from: data))?.Version,
+                !raw.isEmpty else { return "" }
+            return String(raw.split(separator: "-").first ?? Substring(raw))
+        }
 
-                            if !status.enabled {
-                                HStack(spacing: 8) {
-                                    SecureField("输入当前 Mac 登录密码", text: $password)
-                                        .textFieldStyle(.roundedBorder)
-                                        .disabled(working)
-                                        .onSubmit { triggerEnable() }
-                                    Button {
-                                        triggerEnable()
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            if working {
-                                                MKOrbitSpinner(color: .white, size: 13, lineWidth: 1.8)
-                                            }
-                                            Text(working ? "验证中…" : "开启")
-                                        }
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(MKTheme.brand)
-                                    .disabled(working || password.isEmpty)
-                                }
-                                Text("点击后会弹出一次系统管理员授权，仅授权执行 fdesetup authrestart，密码仅存于本机钥匙串。")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
+        nonisolated private static func decodeAuthState(_ data: Data) -> (state: String, url: String?)? {
+            guard let brief = try? JSONDecoder().decode(TailscaleBrief.self, from: data),
+                let state = brief.BackendState else { return nil }
+            let url = (brief.AuthURL?.isEmpty == false) ? brief.AuthURL : nil
+            return (state, url)
+        }
+
+        /// 仅探测本机 127.0.0.1 TCP 端口，用于离线或所选私网地址不可达时区分服务开关状态。
+        nonisolated static func probeLoopback(port: UInt16, timeoutMs: Int32 = 800) -> Bool {
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { return false }
+            defer { Darwin.close(fd) }
+            let flags = Darwin.fcntl(fd, F_GETFL, 0)
+            _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+            let rc = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if rc == 0 { return true }
+            guard errno == EINPROGRESS else { return false }
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            guard Darwin.poll(&pfd, 1, timeoutMs) > 0 else { return false }
+            var soError: Int32 = 0
+            var len = socklen_t(MemoryLayout<Int32>.size)
+            guard Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) == 0 else { return false }
+            return soError == 0
+        }
+
+        /// 生成通过终端安装或切换系统级 Tailscale 的单行命令。
+        nonisolated static func installCommand(brewPath: String?) -> String {
+            if let brew = brewPath {
+                return "osascript -e 'quit app \"Tailscale\"' 2>/dev/null || true; \(brew) install tailscale && sudo $(\(brew) --prefix)/bin/tailscaled install-system-daemon && sudo $(\(brew) --prefix)/bin/tailscale up"
+            }
+            return "/bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\" && eval \"$(/opt/homebrew/bin/brew shellenv 2>/dev/null || /usr/local/bin/brew shellenv)\" && brew install tailscale && sudo $(brew --prefix)/bin/tailscaled install-system-daemon && sudo $(brew --prefix)/bin/tailscale up"
+        }
+
+        nonisolated static func runAdminShell(_ shell: String) -> Bool {
+            let escaped = shell
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            return AuthRestart.runAppleScript("do shell script \"\(escaped)\" with administrator privileges")
+        }
+
+        /// 在系统「终端」中执行命令；若无终端自动化权限，则自动复制到剪贴板供手动粘贴。
+        @MainActor static func openInTerminal(_ command: String) -> (opened: Bool, message: String) {
+            let escaped = command
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            let script = """
+            tell application "Terminal"
+                activate
+                do script "\(escaped)"
+            end tell
+            """
+            if AuthRestart.runAppleScript(script) {
+                return (true, "已在「终端」中打开安装，完成后返回归航会自动刷新。")
+            }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(command, forType: .string)
+            return (false, "未能自动拉起终端，已复制命令到剪贴板，请粘贴到终端执行。")
+        }
+
+        @MainActor static func openSharingSettings() {
+            if let url = URL(string: sharingSettingsURL) {
+                NSWorkspace.shared.open(url)
+            }
+        }
+
+        nonisolated static func fixTailscaleConflict() async -> (ok: Bool, message: String) {
+            await Task.detached(priority: .userInitiated) {
+                _ = AuthRestart.runAppleScript("tell application \"Tailscale\" to quit")
+                let shell = """
+                if [ -x /opt/homebrew/bin/tailscale ]; then \
+                /bin/rm -f /usr/local/bin/tailscale && /bin/ln -sf /opt/homebrew/bin/tailscale /usr/local/bin/tailscale; \
+                fi && \
+                (/bin/launchctl kickstart -k system/com.tailscale.tailscaled 2>/dev/null || /bin/launchctl bootstrap system \(daemonPlist))
+                """
+                if runAdminShell(shell) {
+                    return (true, "已退出图形版并重启 tailscaled。建议同时在系统登录项中移除 Tailscale.app。")
+                }
+                return (false, "未完成管理员授权，已取消修复。")
+            }.value
+        }
+
+        nonisolated static func startTailscaleDaemon() async -> (ok: Bool, message: String) {
+            await Task.detached(priority: .userInitiated) {
+                let shell = "/bin/launchctl bootstrap system \(daemonPlist) 2>/dev/null || /bin/launchctl kickstart -k system/com.tailscale.tailscaled"
+                return runAdminShell(shell)
+                    ? (true, "tailscaled 服务已启动。")
+                    : (false, "未完成管理员授权，无法启动服务。")
+            }.value
+        }
+
+        nonisolated static func registerTailscaleDaemon(binary: String) async -> (ok: Bool, message: String) {
+            await Task.detached(priority: .userInitiated) {
+                _ = AuthRestart.runAppleScript("tell application \"Tailscale\" to quit")
+                let shell = """
+                '\(binary)' install-system-daemon && \
+                if [ -x /opt/homebrew/bin/tailscale ]; then \
+                /bin/rm -f /usr/local/bin/tailscale && /bin/ln -sf /opt/homebrew/bin/tailscale /usr/local/bin/tailscale; \
+                fi
+                """
+                return runAdminShell(shell)
+                    ? (true, "已安装登录前 Tailscale 系统服务。")
+                    : (false, "未完成管理员授权，已取消安装。")
+            }.value
+        }
+    }
+
+    /// Mac 端「环境与插件」统一状态检测与一键安装卡片。
+    @MainActor struct EnvironmentCard: View {
+        @ObservedObject var service: ReceiverService
+        let targetIP: String
+        let onRouteRefresh: () -> Void
+
+        @State private var snapshot: EnvironmentSnapshot?
+        @State private var refreshing = false
+        @State private var busyAction = ""
+        @State private var password = ""
+        @State private var feedback = ""
+        @State private var feedbackIsError = false
+        @State private var fallbackCommand = ""
+        @State private var autoLogin = SMAppService.mainApp.status == .enabled
+
+        private var pendingCount: Int {
+            guard let s = snapshot else { return 0 }
+            var count = 0
+            if s.remoteLogin != .ready { count += 1 }
+            if s.screenSharing == .unreachableOnSelectedIP
+                || (s.screenSharing == .off && !s.remoteDesktops.contains(where: \.installed)) {
+                count += 1
+            }
+            if case .ready = s.tailscale {} else { count += 1 }
+            if s.authRestart.fileVaultOn && !s.authRestart.enabled && s.authRestart.supported { count += 1 }
+            if !service.automationAuthorized { count += 1 }
+            if !autoLogin { count += 1 }
+            return count
+        }
+
+        var body: some View {
+            SurfaceCard(spacing: 12) {
+                HStack(spacing: 8) {
+                    Label("环境与插件", systemImage: "checklist")
+                        .font(.headline)
+                    Spacer()
+                    if let s = snapshot {
+                        if case .conflict = s.tailscale {
+                            StatusPill(title: "有冲突", tone: .warning)
+                        } else if pendingCount == 0 {
+                            StatusPill(title: "已就绪", tone: .online)
+                        } else {
+                            StatusPill(title: "待配置 \(pendingCount)", tone: .warning)
                         }
-                        .padding(12)
-                        .background(MKTheme.subtleFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    Button {
+                        Task { await refresh(syncRoute: true) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(refreshing)
+                    .help("重新检测全部环境与插件")
+                }
 
-                        // 第 2 项：登录前 Tailscale 系统服务
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 8) {
-                                Image(systemName: status.preLoginNetworkClean ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                    .foregroundStyle(status.preLoginNetworkClean ? .green : .orange)
-                                Text(status.preLoginNetworkClean
-                                    ? "2. 登录前 Tailscale 已就绪"
-                                    : (status.guiTailscaleConflict
-                                        ? "2. 检测到图形版 Tailscale 冲突"
-                                        : "2. 切换为登录前 Tailscale"))
-                                    .font(.subheadline.weight(.semibold))
-                                Spacer()
-                                Button("刷新") { Task { await refresh() } }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
-                            }
-
-                            if status.preLoginNetworkClean {
-                                Text("Mac 到达登录界面后即可通过外网连接。")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            } else if status.guiTailscaleConflict {
-                                Text("同时运行图形版 Tailscale.app 会导致登录界面离线，且登录桌面时短暂断网。请在「系统设置 → 通用 → 登录项」关闭或移除 Tailscale.app 后执行：")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                CommandSnippet(command: conflictFixCommand)
-                            } else {
-                                Text("图形版 Tailscale.app 登录后才会联网。请在终端切换为系统级 tailscaled（一次性配置）：")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                CommandSnippet(command: daemonSetupCommand)
-                            }
-                        }
-                        .padding(12)
-                        .background(MKTheme.subtleFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                if let s = snapshot {
+                    VStack(spacing: 8) {
+                        remoteLoginRow(s.remoteLogin)
+                        screenSharingRow(s.screenSharing)
+                        tailscaleRow(s)
+                        authRestartRow(s.authRestart)
+                        automationRow
+                        autoLoginRow
+                        remoteDesktopRow(s.remoteDesktops)
                     }
                 } else {
                     HStack(spacing: 8) {
                         MKOrbitSpinner(size: 14, lineWidth: 2)
-                        Text("正在检查本机文件保险箱状态…")
+                        Text("正在检测本机环境与插件…")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
+                    .padding(.vertical, 6)
                 }
 
                 if !feedback.isEmpty {
@@ -810,30 +945,379 @@
                         .font(.caption)
                         .foregroundStyle(feedbackIsError ? .orange : .green)
                 }
+                if !fallbackCommand.isEmpty {
+                    CommandSnippet(command: fallbackCommand)
+                }
             }
-            .task { await refresh() }
+            .task { await refresh(syncRoute: false) }
+            .onChange(of: targetIP) { _, _ in
+                Task { await refresh(syncRoute: false) }
+            }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                Task { await refresh() }
+                Task { await refresh(syncRoute: true) }
             }
         }
 
-        private func refresh() async {
-            status = await AuthRestart.inspect()
+        // MARK: - 各项检测行
+
+        @ViewBuilder private func remoteLoginRow(_ state: RemoteLoginState) -> some View {
+            let (tone, badge, detail): (MKStatusTone, String, String) = {
+                switch state {
+                case .ready: return (.online, "已开启", "SSH 身份校验与磁盘解锁")
+                case .unreachableOnSelectedIP: return (.warning, "地址不通", "本机已开，但所选地址无法访问")
+                case .off: return (.warning, "未开启", "前往「共享 → 远程登录」开启")
+                case .keyIssue: return (.danger, "密钥异常", "缺少或无法读取 ED25519 主机公钥")
+                }
+            }()
+            envRow(icon: "terminal", title: "远程登录", detail: detail, badge: badge, tone: tone) {
+                if state != .ready {
+                    Button("打开设置") { SystemEnvironment.openSharingSettings() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+            }
         }
 
-        private func triggerEnable() {
-            guard !working, !password.isEmpty else { return }
+        @ViewBuilder private func screenSharingRow(_ state: ScreenSharingState) -> some View {
+            let (tone, badge, detail): (MKStatusTone, String, String) = {
+                switch state {
+                case .ready: return (.online, "已开启", "支持登录界面远程桌面")
+                case .unreachableOnSelectedIP: return (.warning, "地址不通", "本机已开，但所选地址无法访问")
+                case .off: return (.neutral, "未开启", "用 Jump Desktop 或屏幕共享时需开启")
+                }
+            }()
+            envRow(icon: "rectangle.on.rectangle", title: "屏幕共享", detail: detail, badge: badge, tone: tone) {
+                if state != .ready {
+                    Button("打开设置") { SystemEnvironment.openSharingSettings() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+            }
+        }
+
+        @ViewBuilder private func tailscaleRow(_ s: EnvironmentSnapshot) -> some View {
+            let (tone, badge, detail): (MKStatusTone, String, String) = {
+                switch s.tailscale {
+                case .ready(let ip, let ver):
+                    return (.online, "已就绪", ver.isEmpty ? ip : "\(ip) · v\(ver)")
+                case .conflict:
+                    return (.warning, "有冲突", "与图形版 Tailscale.app 同时运行")
+                case .needsLogin:
+                    return (.warning, "未登录", "系统服务已运行，需要登录账号")
+                case .daemonStopped:
+                    return (.warning, "未启动", "系统服务已安装但未运行")
+                case .daemonNotRegistered:
+                    return (.warning, "未安装服务", "需注册为登录前系统服务")
+                case .guiOnly:
+                    return (.warning, "仅图形版", "登录后才联网，建议切换系统服务")
+                case .notInstalled:
+                    return (.neutral, "未安装", s.brewPath == nil ? "将自动安装 Homebrew 与 tailscale" : "外网直连需安装系统级 tailscaled")
+                }
+            }()
+            envRow(icon: "network", title: "Tailscale 服务", detail: detail, badge: badge, tone: tone) {
+                switch s.tailscale {
+                case .ready:
+                    EmptyView()
+                case .conflict:
+                    actionButton("修复", id: "ts-fix", prominent: true) {
+                        let res = await SystemEnvironment.fixTailscaleConflict()
+                        showFeedback(res.message, isError: !res.ok)
+                        await refresh(syncRoute: true)
+                    }
+                case .needsLogin(let authURL):
+                    actionButton("登录", id: "ts-login", prominent: true) {
+                        if let raw = authURL, let url = URL(string: raw), raw.hasPrefix("https://") {
+                            NSWorkspace.shared.open(url)
+                            showFeedback("已在浏览器打开 Tailscale 登录页，完成后返回刷新。", isError: false)
+                        } else {
+                            let cli = s.tailscaleCLIPath ?? "/opt/homebrew/bin/tailscale"
+                            let cmd = "sudo \(cli) up"
+                            let res = SystemEnvironment.openInTerminal(cmd)
+                            fallbackCommand = res.opened ? "" : cmd
+                            showFeedback(res.message, isError: !res.opened)
+                        }
+                    }
+                case .daemonStopped:
+                    actionButton("启动", id: "ts-start", prominent: true) {
+                        let res = await SystemEnvironment.startTailscaleDaemon()
+                        showFeedback(res.message, isError: !res.ok)
+                        await refresh(syncRoute: true)
+                    }
+                case .daemonNotRegistered:
+                    if let bin = s.tailscaledBinaryPath {
+                        actionButton("安装服务", id: "ts-reg", prominent: true) {
+                            let res = await SystemEnvironment.registerTailscaleDaemon(binary: bin)
+                            showFeedback(res.message, isError: !res.ok)
+                            await refresh(syncRoute: true)
+                        }
+                    }
+                case .guiOnly, .notInstalled:
+                    let label = s.tailscale == .guiOnly ? "切换" : "安装"
+                    actionButton(label, id: "ts-install", prominent: true) {
+                        let cmd = SystemEnvironment.installCommand(brewPath: s.brewPath)
+                        let res = SystemEnvironment.openInTerminal(cmd)
+                        fallbackCommand = res.opened ? "" : cmd
+                        showFeedback(res.message, isError: !res.opened)
+                    }
+                }
+            }
+        }
+
+        @ViewBuilder private func authRestartRow(_ auth: AuthRestartStatus) -> some View {
+            VStack(alignment: .leading, spacing: 8) {
+                let (tone, badge, detail): (MKStatusTone, String, String) = {
+                    if !auth.fileVaultOn { return (.online, "无需配置", "文件保险箱未开启") }
+                    if !auth.supported { return (.neutral, "不支持", "当前系统不支持认证重启") }
+                    if auth.enabled { return (.online, "已开启", "重启时自动跳过文件保险箱") }
+                    return (.warning, "未开启", "输入一次本机密码，仅存于钥匙串")
+                }()
+                HStack(spacing: 10) {
+                    Image(systemName: "lock.open.desktopcomputer")
+                        .font(.callout)
+                        .foregroundStyle(tone.foreground)
+                        .frame(width: 22)
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 6) {
+                            Text("免锁盘重启").font(.subheadline.weight(.medium))
+                            Text(badge)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(tone.foreground)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(tone.background, in: Capsule())
+                        }
+                        Text(detail).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if auth.enabled {
+                        Button("关闭", role: .destructive) {
+                            let res = AuthRestart.disable()
+                            showFeedback(res.message, isError: !res.ok)
+                            Task { await refresh(syncRoute: false) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!busyAction.isEmpty)
+                    }
+                }
+                if auth.fileVaultOn && auth.supported && !auth.enabled {
+                    HStack(spacing: 8) {
+                        SecureField("输入当前 Mac 登录密码", text: $password)
+                            .textFieldStyle(.roundedBorder)
+                            .disabled(busyAction == "auth-enable")
+                            .onSubmit { triggerEnableAuth() }
+                        Button {
+                            triggerEnableAuth()
+                        } label: {
+                            HStack(spacing: 5) {
+                                if busyAction == "auth-enable" {
+                                    MKOrbitSpinner(color: .white, size: 12, lineWidth: 1.8)
+                                }
+                                Text(busyAction == "auth-enable" ? "验证中…" : "开启")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(MKTheme.brand)
+                        .controlSize(.small)
+                        .disabled(!busyAction.isEmpty || password.isEmpty)
+                    }
+                    .padding(.leading, 32)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(MKTheme.subtleFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        }
+
+        private var automationRow: some View {
+            envRow(
+                icon: "hand.raised",
+                title: "系统事件权限",
+                detail: "允许收到请求后执行重启",
+                badge: service.automationAuthorized ? "已授权" : "未授权",
+                tone: service.automationAuthorized ? .online : .warning
+            ) {
+                if !service.automationAuthorized {
+                    Button("授权") {
+                        _ = service.checkAutomationPermission(openSettingsIfDenied: true)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.small)
+                }
+            }
+        }
+
+        private var autoLoginRow: some View {
+            envRow(
+                icon: "power",
+                title: "登录自动启动",
+                detail: "重启进入桌面后自动恢复接收",
+                badge: autoLogin ? "已开启" : "未开启",
+                tone: autoLogin ? .online : .neutral
+            ) {
+                if !autoLogin {
+                    Button("开启") {
+                        if let id = DesktopApps.bootID() {
+                            DesktopApps.defaults.set(id, forKey: DesktopApps.stamp)
+                        }
+                        do {
+                            try SMAppService.mainApp.register()
+                            autoLogin = SMAppService.mainApp.status == .enabled
+                            if !autoLogin {
+                                showFeedback("请在系统登录项中允许归航。", isError: true)
+                                SMAppService.openSystemSettingsLoginItems()
+                            }
+                        } catch {
+                            showFeedback("请将归航放入「应用程序」目录后再开启。", isError: true)
+                            SMAppService.openSystemSettingsLoginItems()
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        }
+
+        @ViewBuilder private func remoteDesktopRow(_ apps: [RemoteDesktopApp]) -> some View {
+            let installed = apps.filter(\.installed)
+            let anyRunning = installed.contains(where: \.running)
+            let tone: MKStatusTone = installed.isEmpty ? .neutral : .online
+            let badge = installed.isEmpty ? "未安装" : (anyRunning ? "运行中" : "已安装")
+            let detail = installed.isEmpty
+                ? "重启到登录界面后需用远程桌面登录（任选其一）"
+                : installed.map(\.name).joined(separator: " / ")
+            envRow(icon: "display", title: "远程桌面", detail: detail, badge: badge, tone: tone) {
+                if let first = installed.first, let path = first.path {
+                    Button("打开") {
+                        let url = URL(fileURLWithPath: path)
+                        Task {
+                            _ = try? await NSWorkspace.shared.openApplication(
+                                at: url, configuration: NSWorkspace.OpenConfiguration())
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                } else {
+                    Menu("下载") {
+                        ForEach(apps) { app in
+                            if let url = URL(string: app.downloadURL) {
+                                Link(app.name, destination: url)
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+                }
+            }
+        }
+
+        // MARK: - 公共子视图与操作
+
+        private func envRow<Action: View>(
+            icon: String,
+            title: String,
+            detail: String,
+            badge: String,
+            tone: MKStatusTone,
+            @ViewBuilder action: () -> Action
+        ) -> some View {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.callout)
+                    .foregroundStyle(tone.foreground)
+                    .frame(width: 22)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 6) {
+                        Text(title).font(.subheadline.weight(.medium))
+                        Text(badge)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(tone.foreground)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(tone.background, in: Capsule())
+                    }
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                Spacer()
+                action()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(MKTheme.subtleFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        }
+
+        @ViewBuilder private func actionButton(
+            _ title: String,
+            id: String,
+            prominent: Bool = false,
+            action: @escaping @MainActor () async -> Void
+        ) -> some View {
+            let isBusy = busyAction == id
+            if prominent {
+                Button {
+                    guard busyAction.isEmpty else { return }
+                    busyAction = id
+                    Task {
+                        await action()
+                        busyAction = ""
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if isBusy { MKOrbitSpinner(color: .white, size: 12, lineWidth: 1.8) }
+                        Text(isBusy ? "处理中…" : title)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(MKTheme.brand)
+                .controlSize(.small)
+                .disabled(!busyAction.isEmpty)
+            } else {
+                Button(isBusy ? "处理中…" : title) {
+                    guard busyAction.isEmpty else { return }
+                    busyAction = id
+                    Task {
+                        await action()
+                        busyAction = ""
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!busyAction.isEmpty)
+            }
+        }
+
+        private func triggerEnableAuth() {
+            guard busyAction.isEmpty, !password.isEmpty else { return }
             let input = password
             password = ""
-            working = true
+            busyAction = "auth-enable"
             feedback = ""
             Task {
                 let res = await AuthRestart.enable(password: input)
-                working = false
-                feedback = res.message
-                feedbackIsError = !res.ok
-                await refresh()
+                busyAction = ""
+                showFeedback(res.message, isError: !res.ok)
+                await refresh(syncRoute: false)
             }
+        }
+
+        private func showFeedback(_ text: String, isError: Bool) {
+            feedback = text
+            feedbackIsError = isError
+        }
+
+        private func refresh(syncRoute: Bool) async {
+            guard !refreshing else { return }
+            refreshing = true
+            autoLogin = SMAppService.mainApp.status == .enabled
+            if !service.automationAuthorized { _ = service.checkAutomationPermission() }
+            if syncRoute { onRouteRefresh() }
+            let latest = await SystemEnvironment.inspect(targetIP: targetIP)
+            snapshot = latest
+            if case .ready = latest.tailscale { fallbackCommand = "" }
+            refreshing = false
         }
     }
 #endif

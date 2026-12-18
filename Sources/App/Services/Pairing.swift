@@ -705,7 +705,7 @@ import SwiftUI
                             if editingAddress { listenerSetupCard } else { trustedPeersCard }
                         }
                     }
-                    AuthRestartCard()
+                    EnvironmentCard(service: service, targetIP: address) { syncRoute() }
                     DisclosureGroup("登录与启动设置") { LoginTools() }
                 }
                 .frame(maxWidth: 580)
