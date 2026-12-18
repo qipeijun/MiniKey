@@ -48,25 +48,29 @@ import SwiftUI
         }
     }
 
+    private func isBooted(_ pending: RecoveryRecord) -> Bool {
+        flow.desktopEndpoint != nil || pending.returned != nil || flow.evidence == .unknown
+    }
+
     private func headerAccent(_ pending: RecoveryRecord) -> Color {
         if flow.evidence == .locked { return .orange }
-        if flow.desktopEndpoint != nil || pending.returned != nil { return .green }
+        if isBooted(pending) { return .green }
         return MKTheme.brand
     }
 
     private func headerSymbol(_ pending: RecoveryRecord) -> String {
         if flow.stage == .restarting || flow.stage == .sending { return "paperplane.fill" }
         if flow.evidence == .locked { return "lock.fill" }
-        if flow.desktopEndpoint != nil || pending.returned != nil { return "desktopcomputer" }
+        if isBooted(pending) { return "desktopcomputer" }
         if flow.stage == .awaitingRestart { return "power" }
         return "macmini.fill"
     }
 
     private func headerTitle(_ pending: RecoveryRecord) -> String {
-        if flow.evidence == .locked { return "Mac 等待输入开机密码" }
-        if flow.desktopEndpoint != nil || pending.returned != nil { return "Mac 已到达登录界面" }
-        if flow.stage == .awaitingRestart { return "等待 Mac 开始重启" }
-        return pending.action == .restart ? "正在重启 Mac" : "正在解锁磁盘"
+        if flow.evidence == .locked { return "需要解锁" }
+        if isBooted(pending) { return "已开机" }
+        if flow.stage == .awaitingRestart { return "准备重启" }
+        return pending.action == .restart ? "正在重启" : "正在解锁"
     }
 
     private func header(_ pending: RecoveryRecord) -> some View {
@@ -113,7 +117,7 @@ import SwiftUI
         if flow.evidence == .locked || flow.outcome == .uncertain {
             return .warning
         }
-        if flow.evidence == .system || flow.outcome == .unlocked || flow.outcome == .normal || flow.desktopEndpoint != nil {
+        if flow.evidence == .system || flow.outcome == .unlocked || flow.outcome == .normal || flow.desktopEndpoint != nil || flow.evidence == .unknown {
             return .online
         }
         return .active
@@ -145,9 +149,9 @@ import SwiftUI
             : (pending.receipt == Outcome.normal.rawValue || pending.receipt == Outcome.unlocked.rawValue)
         let title: String = {
             if pending.action == .restart {
-                return acknowledged ? "Mac 已收到重启请求" : "已发送重启请求（等待确认）"
+                return acknowledged ? "已发送重启" : "重启请求待确认"
             }
-            return acknowledged ? "已提交开机密码" : "开机密码结果待确认"
+            return acknowledged ? "已提交密码" : "密码结果待确认"
         }()
 
         return TimelineRow(state: sending ? .active : (acknowledged ? .completed : .attention), isLast: false) {
@@ -182,7 +186,7 @@ import SwiftUI
 
     private func step2BootAndUnlock(_ pending: RecoveryRecord) -> some View {
         let unlockedOrBooted =
-            pending.returned != nil || flow.desktopEndpoint != nil
+            isBooted(pending)
             || flow.outcome == .unlocked || flow.outcome == .normal
             || pending.receipt == Outcome.unlocked.rawValue
         let state: TimelineNodeState =
@@ -244,21 +248,21 @@ import SwiftUI
     }
 
     private func step2Title(_ pending: RecoveryRecord) -> String {
-        if flow.stage == .awaitingRestart { return "等待 Mac 关机重启" }
-        if flow.evidence == .locked { return "Mac 等待输入开机密码（文件保险箱）" }
-        if flow.desktopEndpoint != nil || pending.returned != nil { return "Mac 已开机，可以登录桌面" }
-        return pending.action == .restart ? "等待 Mac 重启上线" : "等待系统启动"
+        if flow.stage == .awaitingRestart { return "准备重启" }
+        if flow.evidence == .locked { return "等待解锁" }
+        if isBooted(pending) { return "已开机" }
+        return pending.action == .restart ? "等待上线" : "等待系统启动"
     }
 
     private var busyDescription: String {
         switch flow.stage {
-        case .checking: return "正在核验连接状态…"
-        case .restarting: return "正在发送重启命令…"
-        case .awaitingRestart: return "等待 Mac 倒计时结束…"
-        case .recovering: return "持续检测上线中…"
-        case .authorizing: return "等待面容或指纹确认…"
-        case .sending: return "正在提交开机密码…"
-        case .saving: return "正在保存密码到钥匙串…"
+        case .checking: return "连接中…"
+        case .restarting: return "发送中…"
+        case .awaitingRestart: return "等待关机…"
+        case .recovering: return flow.evidence == .unknown ? "等待进入桌面…" : "检测中…"
+        case .authorizing: return "等待验证…"
+        case .sending: return "提交中…"
+        case .saving: return "保存中…"
         default: return "处理中…"
         }
     }
@@ -281,18 +285,18 @@ import SwiftUI
                     .background(MKTheme.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .onSubmit { if !password.isEmpty { onUnlock(false) } }
                 if !device.saved && Vault.supported {
-                    Toggle("解锁成功后记住密码（下次直接刷脸）", isOn: $save).font(.caption)
+                    Toggle("解锁成功后记住密码", isOn: $save).font(.caption)
                 }
             }
             PrimaryActionButton(
-                title: quick ? "一键解锁 Mac · \(Vault.label)" : "解锁 Mac",
-                systemImage: quick ? "faceid" : "lock.open",
+                title: "解锁",
+                systemImage: "lock.open",
                 disabled: flow.coolingDown || (!quick && password.isEmpty)
             ) {
                 onUnlock(quick)
             }
             if device.saved && !flow.manualOnly {
-                Button(quick ? "改用手动输入密码" : "使用已保存的快捷解锁") {
+                Button(quick ? "手动输入密码" : "使用已保存密码") {
                     withAnimation(.snappy(duration: 0.2)) {
                         manual.toggle()
                         password = ""
@@ -312,22 +316,30 @@ import SwiftUI
     private func step3DesktopAndOnline(_ pending: RecoveryRecord) -> some View {
         let desktopReady = pending.returned != nil || flow.desktopEndpoint != nil
             || flow.monitor.status.contains("屏幕共享已响应")
-        let state: TimelineNodeState = desktopReady ? .active : .pending
+        let booted = isBooted(pending)
+        let state: TimelineNodeState = (desktopReady || booted) ? .active : .pending
 
         return TimelineRow(state: state, isLast: true) {
             VStack(alignment: .leading, spacing: 8) {
-                Text("登录桌面并上线")
+                Text("进入桌面")
                     .font(.subheadline.weight(.semibold))
 
                 if desktopReady {
-                    Text("Mac 已跳过文件保险箱到达登录界面，点下方按钮登录桌面，进桌面后这里会自动变绿完成。")
+                    Text("远程桌面已就绪，登录桌面后会自动更新为在线。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    PrimaryActionButton(title: desktopButton, systemImage: "desktopcomputer") {
+                        onOpenDesktop()
+                    }
+                } else if booted {
+                    Text("网络已恢复，可直接使用 UU 远程或远程桌面登录。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     PrimaryActionButton(title: desktopButton, systemImage: "desktopcomputer") {
                         onOpenDesktop()
                     }
                 } else {
-                    Text("Mac 回到桌面并启动归航后，这里会自动亮绿灯完成。如需手动登录桌面，也可随时打开远程桌面。")
+                    Text("Mac 进入桌面后会自动更新为在线。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Button {
@@ -349,7 +361,7 @@ import SwiftUI
                 Button {
                     flow.reconcile()
                 } label: {
-                    Label("立即刷新", systemImage: "arrow.clockwise")
+                    Label("刷新", systemImage: "arrow.clockwise")
                         .font(.callout.weight(.medium))
                 }
                 .mkGlassButtonStyle()
@@ -358,7 +370,7 @@ import SwiftUI
 
                 Spacer()
 
-                Button("关闭进度", role: .destructive) {
+                Button("关闭", role: .destructive) {
                     onRequestFinish()
                 }
                 .mkGlassButtonStyle()

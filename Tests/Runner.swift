@@ -338,8 +338,8 @@ import Foundation
             let sim = Sim()
             sim.journal = RecoveryJournal()
             sim.resolved = "100.72.1.88"
-            // 前 2 轮 unavailable，第 3 轮主地址 unavailable -> 解析新 IP -> verified -> newBoot
-            sim.checks = [.verified, .unavailable, .unavailable, .unavailable, .verified]
+            // 第 1 轮 unavailable，第 2 轮主地址 unavailable -> 解析新 IP -> verified -> newBoot
+            sim.checks = [.verified, .unavailable, .unavailable, .verified]
             sim.markers = [origin, origin, newBoot]
             let flow = sim.flow(dnsDevice)
             flow.requestRestart(expected: dnsDevice)

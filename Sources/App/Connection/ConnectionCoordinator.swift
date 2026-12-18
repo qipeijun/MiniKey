@@ -439,7 +439,7 @@ enum AccessFailure: Error {
         outcome = nil
         stage = .checking
         refreshingPresence = true
-        note = "正在检查 Mac 状态…"
+        note = "正在检查状态…"
         evidence = nil
         checkedAt = nil
         resetDesktop()
@@ -560,7 +560,7 @@ enum AccessFailure: Error {
             }
 
             stage = .authorizing
-            note = "请确认面容或指纹以重启 Mac…"
+            note = "请验证身份"
             do {
                 var key = try await services.receiverApproval(target, .restart)
                 defer { key.resetBytes(in: 0..<key.count) }
@@ -573,7 +573,7 @@ enum AccessFailure: Error {
                 }
                 // 身份确认后快速确认一次 Mac 状态没变，再发送重启请求。
                 stage = .checking
-                note = "身份已确认，正在向 Mac 发送重启…"
+                note = "身份已确认，正在发送重启…"
                 let latestMarker = await services.bootMarker(target)
                 guard current(token) else { return }
                 let latestGrant = await services.permission(target)
@@ -607,7 +607,7 @@ enum AccessFailure: Error {
 
                 restartInProgress = false
                 stage = .restarting
-                note = "正在发送重启命令…"
+                note = "正在发送重启…"
                 evidence = nil
                 checkedAt = nil
 
@@ -644,8 +644,8 @@ enum AccessFailure: Error {
                 let activeTicket = pending ?? initialTicket
                 stage = .awaitingRestart
                 note = result == .accepted
-                    ? "Mac 已收到重启请求，正在 10 秒倒计时后关机…"
-                    : "已发送请求但未收到回执，正在自动观察 Mac 状态，不会重复发送。"
+                    ? "已收到请求，约 10 秒后重启"
+                    : "已发送请求，等待 Mac 响应"
                 worker = Task {
                     await trackRestart(token, target, initial: activeTicket)
                 }
@@ -681,26 +681,30 @@ enum AccessFailure: Error {
             stage = ticket.interrupted == nil ? .awaitingRestart : .recovering
             if ticket.interrupted == nil {
                 note = ticket.acknowledged
-                    ? "Mac 正在 10 秒倒计时并关闭系统，请稍候…"
-                    : "正在确认 Mac 是否已开始重启…"
+                    ? "已收到请求，约 10 秒后重启"
+                    : "正在确认是否已开始重启"
             } else if ticket.returned != nil || desktopEndpoint != nil {
-                note = "Mac 已开机到登录界面！请点下方按钮打开远程桌面登录。"
+                note = "Mac 已开机，可使用远程桌面或 UU 远程登录"
+            } else if evidence == .unknown {
+                note = "Mac 已开机，可使用 UU 远程登录"
             } else if ticket.unlockRequestedAt != nil {
-                note = "磁盘密码已提交，Mac 正在继续开机上线…"
+                note = "已提交解锁密码，等待进入系统"
             } else {
-                note = "Mac 正在重启中，通常需要 1～2 分钟，自动检测上线…"
+                note = "正在重启，通常需要 1～2 分钟"
             }
 
-            if round > 1 || ticket.interrupted == nil {
+            // 首轮若距离发起已超过 15 秒或已观测到断开（例如从 UU 切回前台），立即探测不白等。
+            let shouldWaitBeforeProbe = round > 1 || (ticket.interrupted == nil && Date().timeIntervalSince(ticket.started) < 15)
+            if shouldWaitBeforeProbe {
                 await services.rest()
                 guard current(token) else { return }
             }
 
-            // 1. 探测主线路（若主线路不可达且有 MagicDNS，每 3 轮自动尝试找回新 IP）
+            // 1. 探测主线路（若主线路不可达且有 MagicDNS，每 2 轮自动尝试找回新 IP）
             var check = await services.verify(target)
             guard current(token) else { return }
 
-            if check == .unavailable, round % 3 == 0, let dns = target.recoveryName {
+            if check == .unavailable, round % 2 == 0, let dns = target.recoveryName {
                 if let resolvedIP = await services.resolve(dns), current(token),
                     Route.isDirectIP(resolvedIP), resolvedIP != target.host
                 {
@@ -754,7 +758,7 @@ enum AccessFailure: Error {
                     resetDesktop()
                     lastRestartCompletedAt = Date()
                     _ = updateTask(nil)
-                    note = "Mac 已重启上线！"
+                    note = "已上线"
                     return
                 }
 
@@ -777,28 +781,33 @@ enum AccessFailure: Error {
                     evidence = .locked
                     checkedAt = Date()
                     if ticket.unlockRequestedAt == nil || ticket.receipt == Outcome.refused.rawValue {
-                        note = "Mac 正停在开机密码界面（文件保险箱），请在下方输入密码解锁。"
+                        note = "停在文件保险箱界面，请输入开机密码"
                         return
                     }
                     // 刚提交过解锁，可能系统正在解密过渡，继续稍等
                     continue
                 }
 
-                // 不是锁盘且 42462 还没起：说明已开机到达登录界面或正在启动登录项
-                if ticket.interrupted != nil {
-                    evidence = .unknown
-                    checkedAt = Date()
-                    if desktopEndpoint == nil {
-                        let ready = await services.screen(target.endpoint)
-                        guard current(token) else { return }
-                        if ready {
-                            desktopEndpoint = target.endpoint
-                            desktopChecked = Date()
-                            if ticket.returned == nil {
-                                ticket.returned = Date()
-                                _ = updateTask(ticket)
-                            }
+                // SSH 已通且不是锁盘（42462 尚未启动）：即便中途切后台漏抓了断线，也立即回显「已开机」。
+                if ticket.interrupted == nil {
+                    ticket.interrupted = Date()
+                    _ = updateTask(ticket)
+                }
+                evidence = .unknown
+                checkedAt = Date()
+                if desktopEndpoint == nil {
+                    let ready = await services.screen(target.endpoint)
+                    guard current(token) else { return }
+                    if ready {
+                        desktopEndpoint = target.endpoint
+                        desktopChecked = Date()
+                        if ticket.returned == nil {
+                            ticket.returned = Date()
+                            _ = updateTask(ticket)
                         }
+                        note = "Mac 已开机，可使用远程桌面或 UU 远程登录"
+                    } else {
+                        note = "Mac 已开机，可使用 UU 远程登录"
                     }
                 }
                 continue
@@ -842,7 +851,7 @@ enum AccessFailure: Error {
                         evidence = .locked
                         checkedAt = Date()
                         if ticket.unlockRequestedAt == nil || ticket.receipt == Outcome.refused.rawValue {
-                            note = "已通过局域网发现 Mac 正等待文件保险箱解锁，请在下方输入密码。"
+                            note = "已通过局域网检测到文件保险箱，请输入开机密码"
                             return
                         }
                         continue
@@ -861,6 +870,9 @@ enum AccessFailure: Error {
                                     ticket.returned = ticket.returned ?? Date()
                                     _ = updateTask(ticket)
                                 }
+                                note = "Mac 已开机，可使用远程桌面或 UU 远程登录"
+                            } else {
+                                note = "Mac 已开机，可使用 UU 远程登录"
                             }
                         }
                     }
@@ -868,13 +880,13 @@ enum AccessFailure: Error {
             }
         }
 
-        // 达到最大等待时间：不判失败、不锁死设备，给大白话提示并允许随时点「重新检查」
+        // 达到最大等待时间：不判失败、不锁死设备，给大白话提示并允许随时点「刷新」
         if ticket.interrupted == nil {
-            note = "还没有检测到 Mac 关机。请检查 Mac 是否有未保存的文件弹窗，或是否取消了重启。"
-        } else if desktopEndpoint != nil {
-            note = "Mac 已开机，请点「打开远程桌面」登录；登录后点「立即刷新」确认上线。"
+            note = "未检测到关机，请检查 Mac 是否有弹窗或取消了重启"
+        } else if desktopEndpoint != nil || evidence == .unknown {
+            note = "Mac 已开机，可使用远程桌面或 UU 远程登录"
         } else {
-            note = "等待超时，Mac 可能停在开机密码界面或正在连接网络。点「继续等待」可继续检查。"
+            note = "等待超时，Mac 可能仍在开机或尚未联网"
         }
     }
 
@@ -910,7 +922,7 @@ enum AccessFailure: Error {
                 return
             }
             stage = .authorizing
-            note = "请确认面容或指纹以测试连接（不会重启）"
+            note = "请验证身份以测试连接"
             do {
                 var key = try await services.receiverApproval(target, .test)
                 defer { key.resetBytes(in: 0..<key.count) }
@@ -942,7 +954,7 @@ enum AccessFailure: Error {
                     evidence = .system
                     checkedAt = Date()
                     permission = .allowed
-                    note = "连接测试通过！随时可以一键重启 Mac。"
+                    note = "连接测试通过"
                 case .changed:
                     _ = noteEvidence(.receiverChanged)
                     testFailure = "Mac 接收端身份已变化，请重新扫码配对。"
@@ -1225,7 +1237,7 @@ enum AccessFailure: Error {
             if i > 1 { await services.rest() }
             guard current(token) else { return }
             if ContinuousClock.now >= deadline { break }
-            note = wait ? "正在自动等待 Mac 上线…" : "正在检查 Mac 状态…"
+            note = wait ? "等待 Mac 上线…" : "正在检查状态…"
             let verified = await services.verify(d)
             guard current(token) else { return }
             if verified == .unavailable {

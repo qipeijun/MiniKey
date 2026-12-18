@@ -181,11 +181,11 @@ import SwiftUI
     import ServiceManagement
 
     extension TailNode {
-        /// 兼容 App Store / Standalone 图形版和 Homebrew tailscaled 命令行安装路径。
+        /// 优先使用系统级 Homebrew tailscale CLI（避免与旧图形版冲突），再回退 App 路径。
         private static let cliCandidates = [
-            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
             "/opt/homebrew/bin/tailscale",
             "/usr/local/bin/tailscale",
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
             "/usr/bin/tailscale",
         ]
 

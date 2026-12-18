@@ -425,9 +425,13 @@
         let passwordSaved: Bool
         /// 是否检测到系统级登录前 Tailscale 守护进程（tailscaled LaunchDaemon）。
         let preLoginTailscaleReady: Bool
+        /// 是否同时运行了图形版 Tailscale.app（会与 tailscaled 抢占路由导致登录前离线和短暂断网）。
+        let guiTailscaleConflict: Bool
 
         /// 认证重启是否已配置完成并可直接执行。
         var enabled: Bool { fileVaultOn && supported && sudoersInstalled && passwordSaved }
+        /// 登录前网络是否真正无冲突就绪。
+        var preLoginNetworkClean: Bool { preLoginTailscaleReady && !guiTailscaleConflict }
     }
 
     /// 仅在 macOS 本机管理认证重启（fdesetup authrestart）：
@@ -498,12 +502,14 @@
                 let supported = supportedRes.exitCode == 0
                     && supportedRes.output.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true"
                 let daemonReady = detectPreLoginTailscale()
+                let guiConflict = daemonReady && detectGUITailscaleRunning()
                 return AuthRestartStatus(
                     fileVaultOn: fvOn,
                     supported: supported,
                     sudoersInstalled: sudoers,
                     passwordSaved: saved,
-                    preLoginTailscaleReady: daemonReady
+                    preLoginTailscaleReady: daemonReady,
+                    guiTailscaleConflict: guiConflict
                 )
             }.value
         }
@@ -649,6 +655,13 @@
                 return line.hasSuffix("/tailscaled") || line == "tailscaled"
             }
         }
+
+        nonisolated private static func detectGUITailscaleRunning() -> Bool {
+            let ps = runSimple("/bin/ps", args: ["-eo", "comm"])
+            return ps.output.split(separator: "\n").contains { line in
+                line.contains("/Applications/Tailscale.app/") || line.contains("io.tailscale.ipn.macsys")
+            }
+        }
     }
 
     /// Mac 端「方案 B：跳过文件保险箱重启」傻瓜式配置卡片。
@@ -663,19 +676,25 @@
         osascript -e 'quit app "Tailscale"' && brew install tailscale && sudo $(brew --prefix)/bin/tailscaled install-system-daemon && sudo $(brew --prefix)/bin/tailscale up
         """
 
+        private let conflictFixCommand = """
+        osascript -e 'quit app "Tailscale"' && sudo rm -f /usr/local/bin/tailscale && sudo ln -sf $(brew --prefix)/bin/tailscale /usr/local/bin/tailscale && sudo launchctl kickstart -k system/com.tailscale.tailscaled && sudo tailscale up
+        """
+
         var body: some View {
             SurfaceCard(spacing: 14) {
                 HStack {
-                    Label("跳过文件保险箱重启（5G 外网推荐）", systemImage: "lock.open.desktopcomputer")
+                    Label("免锁盘重启", systemImage: "lock.open.desktopcomputer")
                         .font(.headline)
                     Spacer()
                     if let status {
                         if !status.fileVaultOn {
-                            StatusPill(title: "未开文件保险箱", tone: .online)
-                        } else if status.enabled && status.preLoginTailscaleReady {
+                            StatusPill(title: "无需配置", tone: .online)
+                        } else if status.enabled && status.preLoginNetworkClean {
                             StatusPill(title: "已就绪", tone: .online)
+                        } else if status.guiTailscaleConflict {
+                            StatusPill(title: "网络冲突", tone: .warning)
                         } else if status.enabled {
-                            StatusPill(title: "待配登录前网络", tone: .warning)
+                            StatusPill(title: "待配网络", tone: .warning)
                         } else {
                             StatusPill(title: "未开启", tone: .neutral)
                         }
@@ -726,7 +745,7 @@
                                             if working {
                                                 MKOrbitSpinner(color: .white, size: 13, lineWidth: 1.8)
                                             }
-                                            Text(working ? "验证中…" : "一键开启")
+                                            Text(working ? "验证中…" : "开启")
                                         }
                                     }
                                     .buttonStyle(.borderedProminent)
@@ -744,11 +763,13 @@
                         // 第 2 项：登录前 Tailscale 系统服务
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 8) {
-                                Image(systemName: status.preLoginTailscaleReady ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                    .foregroundStyle(status.preLoginTailscaleReady ? .green : .orange)
-                                Text(status.preLoginTailscaleReady
-                                    ? "2. 登录前 Tailscale 系统服务已运行"
-                                    : "2. 需切换为登录前 Tailscale 系统服务")
+                                Image(systemName: status.preLoginNetworkClean ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                    .foregroundStyle(status.preLoginNetworkClean ? .green : .orange)
+                                Text(status.preLoginNetworkClean
+                                    ? "2. 登录前 Tailscale 已就绪"
+                                    : (status.guiTailscaleConflict
+                                        ? "2. 检测到图形版 Tailscale 冲突"
+                                        : "2. 切换为登录前 Tailscale"))
                                     .font(.subheadline.weight(.semibold))
                                 Spacer()
                                 Button("刷新") { Task { await refresh() } }
@@ -756,12 +777,17 @@
                                     .controlSize(.mini)
                             }
 
-                            if status.preLoginTailscaleReady {
-                                Text("Mac 到达登录界面即可通过 5G 外网连上远程桌面。")
+                            if status.preLoginNetworkClean {
+                                Text("Mac 到达登录界面后即可通过外网连接。")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                            } else if status.guiTailscaleConflict {
+                                Text("同时运行图形版 Tailscale.app 会导致登录界面离线，且登录桌面时短暂断网。请在「系统设置 → 通用 → 登录项」关闭或移除 Tailscale.app 后执行：")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                CommandSnippet(command: conflictFixCommand)
                             } else {
-                                Text("图形版 Tailscale.app 登录后才会联网。要从 5G 连上登录界面，需在终端切换为系统级 tailscaled（一次性配置）：")
+                                Text("图形版 Tailscale.app 登录后才会联网。请在终端切换为系统级 tailscaled（一次性配置）：")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                 CommandSnippet(command: daemonSetupCommand)

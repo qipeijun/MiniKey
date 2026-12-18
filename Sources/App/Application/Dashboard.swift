@@ -7,8 +7,8 @@ import SwiftUI
 /// 控制端设备舱与状态驱动首页，供 iOS 独立视图与 macOS 双栏详情区共用。
 @MainActor struct Dashboard: View {
     private enum ActionTab: String, CaseIterable, Identifiable {
-        case restart = "重启 Mac"
-        case unlock = "解锁磁盘"
+        case restart = "重启"
+        case unlock = "解锁"
         var id: String { rawValue }
     }
 
@@ -292,14 +292,14 @@ import SwiftUI
             if d.hasReceiver {
                 HStack {
                     if flow.permission == .denied {
-                        Text("配对已撤销 · 请重新扫码")
+                        Text("授权已移除 · 请重新扫码")
                     } else if flow.online() && flow.permission == .allowed {
-                        Text("已连接 · 可随时重启")
+                        Text("已配对")
                     } else {
                         Text("已配对")
                     }
                     Spacer()
-                    if d.recoveryName != nil { Text("自动找回地址") }
+                    if d.recoveryName != nil { Text("MagicDNS") }
                 }
                 .font(.caption)
                 .opacity(0.9)
@@ -480,6 +480,12 @@ import SwiftUI
             return ("身份异常", .danger)
         }
         if flow.busy {
+            if flow.evidence == .unknown && (flow.stage == .recovering || flow.stage == .awaitingRestart) {
+                return ("已开机", .online)
+            }
+            if flow.desktopEndpoint != nil && (flow.stage == .recovering || flow.stage == .awaitingRestart) {
+                return ("已开机", .online)
+            }
             return (shortStageTitle, .active)
         }
         if flow.stage == .needsNetwork {
@@ -491,17 +497,17 @@ import SwiftUI
         case .down: return ("离线", .warning)
         case .unknown: return ("已开机", .active)
         case .changed, .receiverChanged: return ("身份异常", .danger)
-        case nil: return ("待检查", .neutral)
+        case nil: return ("未检查", .neutral)
         }
     }
 
     private var shortStageTitle: String {
         switch flow.stage {
-        case .checking: return "检查中"
+        case .checking: return "连接中"
         case .restarting: return "发送中"
-        case .awaitingRestart: return "倒计时中"
+        case .awaitingRestart: return "准备重启"
         case .recovering: return "等待上线"
-        case .authorizing: return "等待确认"
+        case .authorizing: return "验证中"
         case .sending: return "提交中"
         case .saving: return "保存中"
         case .waiting: return "等待网络"
@@ -742,7 +748,7 @@ import SwiftUI
         if let failure = flow.restartError { return ("重启未发出", failure, .warning) }
         if let testFailure = flow.testFailure { return ("连接测试未通过", testFailure, .warning) }
         if let completedAt = flow.lastRestartCompletedAt, flow.evidence == .system {
-            return ("Mac 已重启上线", "完成于 " + completedAt.formatted(date: .omitted, time: .standard), .online)
+            return ("已上线", "完成于 " + completedAt.formatted(date: .omitted, time: .standard), .online)
         }
         if let outcome = flow.outcome, d.identityBlocked != true {
             let tone: MKStatusTone = {
@@ -795,15 +801,15 @@ import SwiftUI
         )
     }
 
-    // 分页 1：一键重启 Mac
+    // 分页 1：重启
     private func restartActionView(_ d: Device) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("点下方按钮并刷一下\(Vault.label)，**\(d.name)** 会倒计时 10 秒后自动重启并跟踪上线进度。")
+            Text("验证身份后，**\(d.name)** 将在 10 秒后重启。")
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
             PrimaryActionButton(
-                title: "重启 Mac · \(Vault.label)",
+                title: "重启",
                 systemImage: "arrow.clockwise",
                 role: .destructive,
                 disabled: !flow.canRestart || !Vault.supported
@@ -814,11 +820,11 @@ import SwiftUI
             }
 
             if !Vault.supported {
-                Text("请先在系统设置中开启面容 ID 或触控 ID。")
+                Text("请先在系统设置中开启生物识别。")
                     .font(.caption)
                     .foregroundStyle(.orange)
             } else if let date = d.connectionTestedAt {
-                Text("上次连接测试通过 · " + date.formatted(date: .abbreviated, time: .shortened))
+                Text("上次测试通过 · " + date.formatted(date: .abbreviated, time: .shortened))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -860,21 +866,21 @@ import SwiftUI
                     .background(MKTheme.subtleFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                     if !d.saved && Vault.supported {
-                        Toggle("解锁成功后记住密码（下次直接刷脸）", isOn: $save)
+                        Toggle("解锁成功后记住密码", isOn: $save)
                             .font(.callout)
                     }
                 }
 
                 PrimaryActionButton(
-                    title: quick ? "一键解锁磁盘 · \(Vault.label)" : "解锁磁盘",
-                    systemImage: quick ? "faceid" : "lock.open",
+                    title: "解锁",
+                    systemImage: "lock.open",
                     disabled: flow.coolingDown || (!quick && password.isEmpty)
                 ) {
                     start(quick: quick)
                 }
 
                 if d.saved && !flow.manualOnly {
-                    Button(quick ? "改用手动输入密码" : "使用 \(Vault.label) 快捷解锁") {
+                    Button(quick ? "手动输入密码" : "使用已保存密码") {
                         withAnimation(.snappy(duration: 0.2)) {
                             manual.toggle()
                             password = ""
@@ -899,7 +905,7 @@ import SwiftUI
             MKGlassContainer(spacing: 10) {
                 HStack(spacing: 10) {
                     QuickTileButton(
-                        title: "刷新状态",
+                        title: "刷新",
                         systemImage: "arrow.clockwise",
                         disabled: flow.stage != .idle || flow.coolingDown
                     ) {
@@ -1011,14 +1017,14 @@ import SwiftUI
 
     private var stepTitle: String {
         switch flow.stage {
-        case .checking: return "正在检查 Mac"
-        case .restarting: return "正在发送重启命令"
-        case .awaitingRestart: return "等待 Mac 倒计时关机"
-        case .recovering: return "正在等待 Mac 上线"
-        case .authorizing: return "等待面容或指纹确认"
-        case .sending: return "正在提交开机密码"
-        case .saving: return "正在保存密码"
-        case .waiting: return "等待网络连接"
+        case .checking: return "正在连接"
+        case .restarting: return "正在发送"
+        case .awaitingRestart: return "准备重启"
+        case .recovering: return "等待上线"
+        case .authorizing: return "等待验证"
+        case .sending: return "正在提交"
+        case .saving: return "正在保存"
+        case .waiting: return "等待网络"
         default: return "处理中"
         }
     }
@@ -1032,7 +1038,7 @@ import SwiftUI
     }
 
     private var desktopButton: String {
-        isPhone ? "用 Jump Desktop 打开桌面" : "打开系统屏幕共享"
+        isPhone ? "打开远程桌面" : "打开屏幕共享"
     }
 
     private func syncDefaultTab(for d: Device?) {
